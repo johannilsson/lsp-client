@@ -1,7 +1,10 @@
 //! `lsp-client`: a command line that asks language servers questions, through a
 //! daemon that keeps a server running per workspace.
 
+#![cfg_attr(not(unix), expect(dead_code, reason = "only the daemon uses it, and the daemon needs Unix sockets"))]
+
 mod config;
+#[cfg(unix)]
 mod daemon;
 mod format;
 mod position;
@@ -776,13 +779,17 @@ fn session_log(root: &str, lines: usize) {
     }
 }
 
-fn daemon_run(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) {
+/// What each daemon function fails with where there are no Unix sockets.
+const NO_DAEMON: &str = "the lsp-client daemon needs Unix sockets, which this platform does not have; use --tcp";
+
+#[cfg(unix)]
+fn run_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) -> Result<()> {
     let options = daemon::DaemonOptions {
         build_tool: effective.build_tool.clone(),
         initialization_options: effective.initialization_options.clone(),
         profile: effective.server_profile.clone(),
     };
-    let ended = daemon::run_daemon(
+    daemon::run_daemon(
         &effective.root,
         required(effective.server.as_ref(), "--server"),
         effective.server_args(),
@@ -790,8 +797,16 @@ fn daemon_run(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u
         verbosity,
         required(effective.language_id.as_ref(), "--language-id"),
         options,
-    );
-    if let Err(e) = ended {
+    )
+}
+
+#[cfg(not(unix))]
+fn run_daemon(_effective: &EffectiveConfig, _verbosity: Verbosity, _idle_timeout: u64) -> Result<()> {
+    Err(NO_DAEMON.into())
+}
+
+fn daemon_run(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) {
+    if let Err(e) = run_daemon(effective, verbosity, idle_timeout) {
         eprintln!("daemon error: {e}");
         // For `session start`, which does not see this stderr without --verbose.
         let _ = std::fs::write(session_file::startup_error_path(&effective.root), e.to_string());
@@ -1196,6 +1211,9 @@ fn wait_for_starting_daemon(root: &str, timeout: Option<Duration>) -> Result<Rea
 fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) -> Result<()> {
     use std::process::Stdio;
 
+    if !cfg!(unix) {
+        return Err(NO_DAEMON.into());
+    }
     let server = effective.server.as_deref().ok_or("--server is required to start a daemon")?;
     let language_id = effective.language_id.as_deref().ok_or("--language-id is required to start a daemon")?;
 
@@ -1345,7 +1363,7 @@ fn wait_for_daemon_ready(
     _verbosity: Verbosity,
     _timeout: Option<Duration>,
 ) -> Result<WaitOutcome> {
-    Err("Unix sockets not available on this platform".into())
+    Err(NO_DAEMON.into())
 }
 
 /// Connect to the daemon socket and send the internal `lsp-client/stop`
@@ -1363,7 +1381,7 @@ fn send_stop_to_daemon(socket_path: &str, verbosity: Verbosity) -> Result<()> {
 
 #[cfg(not(unix))]
 fn send_stop_to_daemon(_socket_path: &str, _verbosity: Verbosity) -> Result<()> {
-    Err("Unix sockets not available on this platform".into())
+    Err(NO_DAEMON.into())
 }
 
 // ---------------------------------------------------------------------------
