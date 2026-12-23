@@ -100,9 +100,12 @@ fn windows_file_uri(path: &str) -> String {
 }
 
 pub fn uri_to_path(uri: &str) -> &str {
-    // On Windows the path starts at the drive letter: `file:///C:/a` is `C:/a`.
-    let scheme = if cfg!(windows) { "file:///" } else { "file://" };
-    uri.strip_prefix(scheme).unwrap_or(uri)
+    if cfg!(windows) { windows_uri_to_path(uri) } else { uri.strip_prefix("file://").unwrap_or(uri) }
+}
+
+/// `C:/a` for `file:///C:/a`, and `//server/share` for `file://server/share`.
+fn windows_uri_to_path(uri: &str) -> &str {
+    uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file:")).unwrap_or(uri)
 }
 
 /// The parameters of `initialize` for the workspace at `root`. `options` is sent as
@@ -184,13 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_paths_become_file_uris() {
-        for (resolved, uri) in [
-            (r"\\?\C:\my project\a.rs", "file:///C:/my project/a.rs"),
-            (r"C:\a.rs", "file:///C:/a.rs"),
-            (r"\\?\UNC\server\share\a.rs", "file://server/share/a.rs"),
+    fn windows_paths_become_file_uris_and_back() {
+        for (resolved, uri, path) in [
+            (r"\\?\C:\my project\a.rs", "file:///C:/my project/a.rs", "C:/my project/a.rs"),
+            (r"C:\a.rs", "file:///C:/a.rs", "C:/a.rs"),
+            (r"\\?\UNC\server\share\a.rs", "file://server/share/a.rs", "//server/share/a.rs"),
         ] {
             assert_eq!(windows_file_uri(&without_verbatim_prefix(resolved)), uri);
+            assert_eq!(windows_uri_to_path(uri), path);
         }
+        // Not a file: shown as it is.
+        assert_eq!(windows_uri_to_path("jar:///C:/lib.jar!/A.class"), "jar:///C:/lib.jar!/A.class");
     }
 }
