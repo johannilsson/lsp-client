@@ -1,20 +1,10 @@
+use crate::protocol::{self, file_uri, strings};
+use crate::servers::ImportState;
 use crate::transport::{Result, Transport};
-use serde_json::{json, Value};
+use crate::verbosity::Verbosity;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
-
-/// Why the server refused `initialize`, if its answer is an error rather than a
-/// result: its message and code. A server that has not initialized cannot answer
-/// anything, so this ends the session instead of being shown as an empty answer.
-pub fn initialize_error(resp: &Value) -> Option<String> {
-    let err = resp.get("error").filter(|e| !e.is_null())?;
-    let message = err["message"].as_str().unwrap_or("no message");
-    Some(match err["code"].as_i64() {
-        Some(code) => format!("the language server refused to initialize: {message} (error {code})"),
-        None => format!("the language server refused to initialize: {message}"),
-    })
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IdleResult {
@@ -53,62 +43,62 @@ impl WaitOutcome {
     }
 }
 
-/// Answer to `lsp-client/status`: what the daemon knows about the project import.
-#[derive(Debug, Default, PartialEq)]
-pub struct DaemonStatus {
-    /// `"none"` (the server doesn't report imports), `"running"`, `"ok"` or `"problem"`.
-    pub import_state: String,
-    /// One message per folder that was not imported, when `import_state` is `"problem"`.
-    pub import_problems: Vec<String>,
+/// A place in a file as people give it: line and column count from 1.
+#[derive(clap::Args)]
+pub struct Place {
+    pub file: String,
+    /// Line number (1-based)
+    #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+    pub line: u32,
+    /// Column number (1-based)
+    #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+    pub col: u32,
 }
 
-impl DaemonStatus {
-    pub fn from_result(result: &Value) -> Self {
-        DaemonStatus {
-            import_state: result["import"]["state"].as_str().unwrap_or("none").to_owned(),
-            import_problems: result["import"]["problems"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
-        }
+impl Place {
+    /// The place as the protocol gives it, counting from 0.
+    fn position(&self) -> Value {
+        json!({"line": self.line - 1, "character": self.col - 1})
     }
 
-    /// Warnings to show next to a query's answer: an empty answer from a
-    /// project that was not imported (or is still being imported) does not
-    /// mean there is nothing to find.
-    pub fn query_warnings(&self) -> Vec<String> {
-        match self.import_state.as_str() {
-            "problem" => self.import_problems.iter().map(|p| format!("Warning: {p}")).collect(),
-            "running" => vec![
-                "Warning: the project import is still running, so results may be incomplete \
-                 (`lsp-client session wait-ready` waits for it)."
-                    .to_owned(),
-            ],
-            _ => Vec::new(),
-        }
+    /// The parameters every query about a position starts from.
+    fn params(&self) -> Value {
+        json!({"textDocument": {"uri": file_uri(&self.file)}, "position": self.position()})
     }
+}
+
+/// The parameters of a query about a whole file.
+fn file_params(file: &str) -> Value {
+    json!({"textDocument": {"uri": file_uri(file)}})
+}
+
+/// A document the server has open.
+struct OpenDocument {
+    version: u32,
+    /// When the file was last changed, as of when it was sent; `None` if that could
+    /// not be read.
+    modified: Option<SystemTime>,
+}
+
+fn modified(file: &str) -> Option<SystemTime> {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+}
+
+fn read_file(file: &str) -> Result<String> {
+    Ok(std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?)
 }
 
 pub struct LspSession {
     pub transport: Transport,
     next_id: u64,
-    verbose: bool,
+    verbosity: Verbosity,
     pub timeout: Option<Duration>,
     /// Result of the most recent `wait_for_idle` call (None in daemon mode).
     pub last_idle_result: Option<IdleResult>,
-    /// Tracks URIs that have been opened and their current document version.
-    opened_versions: HashMap<String, u32>,
-    /// Tracks the mtime at which each URI was last sent to the server.
-    opened_mtimes: HashMap<String, SystemTime>,
+    /// The documents that have been opened, by URI.
+    opened: HashMap<String, OpenDocument>,
     /// Sent as `initializationOptions` by `initialize` (`[initialization_options]` in the config file).
     init_options: Option<Value>,
-}
-
-fn file_uri(path: &str) -> String {
-    let p = Path::new(path).canonicalize().unwrap_or_else(|_| Path::new(path).to_path_buf());
-    format!("file://{}", p.display())
 }
 
 /// Direction of a call hierarchy query.
@@ -119,59 +109,35 @@ pub enum CallDirection {
 }
 
 impl LspSession {
-    pub fn new(transport: Transport, verbose: bool, timeout: Option<Duration>) -> Self {
-        Self {
-            transport,
-            next_id: 1,
-            verbose,
-            timeout,
-            last_idle_result: None,
-            opened_versions: HashMap::new(),
-            opened_mtimes: HashMap::new(),
-            init_options: None,
-        }
+    pub fn new(transport: Transport, verbosity: Verbosity, timeout: Option<Duration>) -> Self {
+        Self { transport, next_id: 1, verbosity, timeout, last_idle_result: None, opened: HashMap::new(), init_options: None }
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
 
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-
-        if self.verbose {
+        if self.verbosity.is_verbose() {
             eprintln!("[DEBUG] >>> {method} (id={id})");
         }
 
-        self.transport.send_raw(&msg.to_string())?;
+        self.transport.send(&protocol::request(id, method, params))?;
 
         loop {
             let response = self.transport.reader.read_message()?;
 
             // Server-initiated request: has both "method" and "id" — ack it
             if response.get("method").is_some() && response.get("id").is_some() {
-                if self.verbose {
-                    eprintln!(
-                        "[DEBUG] <<< server request: {} (id={})",
-                        response["method"], response["id"]
-                    );
+                if self.verbosity.is_verbose() {
+                    eprintln!("[DEBUG] <<< server request: {} (id={})", response["method"], response["id"]);
                 }
-                let ack = json!({
-                    "jsonrpc": "2.0",
-                    "id": response["id"],
-                    "result": null,
-                });
-                self.transport.send_raw(&ack.to_string())?;
+                self.transport.send(&protocol::response(&response["id"], Value::Null))?;
                 continue;
             }
 
             // Notification: has "method" but no "id" — skip
             if response.get("method").is_some() {
-                if self.verbose {
+                if self.verbosity.is_verbose() {
                     eprintln!("[DEBUG] <<< notification: {}", response["method"]);
                 }
                 continue;
@@ -185,22 +151,17 @@ impl LspSession {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        self.transport.send_raw(&msg.to_string())
+        Ok(self.transport.send(&protocol::notification(method, params))?)
     }
 
     /// Ask the daemon for its project import state.  `None` if the daemon does
     /// not answer (older version, or busy past the read timeout).
-    pub fn daemon_status(&mut self) -> Option<DaemonStatus> {
+    pub fn import_state(&mut self) -> Option<ImportState> {
         let resp = self.request("lsp-client/status", json!({})).ok()?;
-        if resp.get("error").is_some_and(|e| !e.is_null()) {
+        if protocol::error(&resp).is_some() {
             return None;
         }
-        Some(DaemonStatus::from_result(&resp["result"]))
+        ImportState::from_json(&resp["result"]["import"])
     }
 
     /// Options to send as `initializationOptions` in `initialize`.
@@ -209,82 +170,33 @@ impl LspSession {
     }
 
     pub fn initialize(&mut self, root: &str) -> Result<Value> {
-        let root_uri = file_uri(root);
-        let basename = Path::new(root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut params = json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {
-                    "hover": {"contentFormat": ["plaintext", "markdown"]},
-                    "completion": {"completionItem": {"snippetSupport": false}},
-                    "definition": {},
-                    "implementation": {},
-                    "typeDefinition": {},
-                    "callHierarchy": {},
-                    "references": {},
-                    "documentSymbol": {},
-                    "diagnostic": {},
-                    "formatting": {},
-                    "signatureHelp": {
-                        "signatureInformation": {"parameterInformation": {"labelOffsetSupport": true}},
-                    },
-                    "codeAction": {
-                        "codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix", "source.organizeImports"]}},
-                    },
-                    "rename": {},
-                    "semanticTokens": {
-                        "requests": {"full": true, "range": true},
-                        "tokenTypes": [],
-                        "tokenModifiers": [],
-                        "formats": ["relative"],
-                    },
-                    "inlayHint": {},
-                },
-                "workspace": {
-                    "symbol": {},
-                },
-                // Without this, servers (e.g. rust-analyzer) send no $/progress,
-                // and wait_for_idle cannot tell when indexing has finished.
-                "window": {"workDoneProgress": true},
-            },
-            "workspaceFolders": [{"uri": root_uri, "name": basename}],
-        });
-        if let Some(opts) = &self.init_options {
-            params["initializationOptions"] = opts.clone();
-        }
-        let resp = self.request("initialize", params)?;
-        if let Some(err) = initialize_error(&resp) {
-            return Err(err.into());
+        let resp = self.request("initialize", protocol::initialize_params(root, self.init_options.clone()))?;
+        if let Some(refusal) = protocol::initialize_refusal(&resp) {
+            return Err(refusal.into());
         }
         self.notify("initialized", json!({}))?;
         Ok(resp)
     }
 
     pub fn did_open(&mut self, file_path: &str, language_id: &str) -> Result<()> {
-        let text = std::fs::read_to_string(file_path)
-            .map_err(|e| format!("cannot read {file_path}: {e}"))?;
+        let text = read_file(file_path)?;
         let uri = file_uri(file_path);
-        let mtime = std::fs::metadata(file_path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        self.notify("textDocument/didOpen", json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": language_id,
-                "version": 1,
-                "text": text,
-            }
-        }))?;
-        self.opened_versions.insert(uri.clone(), 1);
-        self.opened_mtimes.insert(uri, mtime);
+        let document = OpenDocument { version: 1, modified: modified(file_path) };
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": document.version,
+                    "text": text,
+                }
+            }),
+        )?;
+        self.opened.insert(uri, document);
         // Wait for server to finish indexing before we query.
         // Only possible in TCP mode — Unix socket (daemon mode) handles this server-side.
-        if self.transport.supports_timeout() {
-            let max_wait = self.timeout.unwrap_or(Duration::from_secs(60));
-            let result = self.wait_for_idle(max_wait);
-            self.last_idle_result = Some(result);
-        }
+        self.wait_for_index(self.timeout.unwrap_or(Duration::from_secs(60)));
         Ok(())
     }
 
@@ -292,21 +204,20 @@ impl LspSession {
     /// The URI must have been previously opened with `did_open`.
     pub fn did_change(&mut self, file_path: &str) -> Result<()> {
         let uri = file_uri(file_path);
-        let Some(version) = self.opened_versions.get_mut(&uri) else {
+        let Some(document) = self.opened.get_mut(&uri) else {
             return Ok(()); // file was never opened; caller should use did_open
         };
-        let text = std::fs::read_to_string(file_path)
-            .map_err(|e| format!("cannot read {file_path}: {e}"))?;
-        let mtime = std::fs::metadata(file_path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        *version += 1;
-        let new_version = *version;
-        self.opened_mtimes.insert(uri.clone(), mtime);
-        self.notify("textDocument/didChange", json!({
-            "textDocument": {"uri": uri, "version": new_version},
-            "contentChanges": [{"text": text}],
-        }))
+        let text = read_file(file_path)?;
+        document.version += 1;
+        document.modified = modified(file_path);
+        let new_version = document.version;
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": new_version},
+                "contentChanges": [{"text": text}],
+            }),
+        )
     }
 
     /// Ensure the server has the current content of `file_path`.
@@ -314,15 +225,11 @@ impl LspSession {
     /// modified on disk since it was last sent.
     pub fn ensure_current(&mut self, file_path: &str, language_id: &str) -> Result<()> {
         let uri = file_uri(file_path);
-        if !self.opened_versions.contains_key(&uri) {
+        let Some(document) = self.opened.get(&uri) else {
             return self.did_open(file_path, language_id);
-        }
-        let current_mtime = std::fs::metadata(file_path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let stored_mtime = self.opened_mtimes.get(&uri).copied().unwrap_or(SystemTime::UNIX_EPOCH);
-        if current_mtime > stored_mtime {
-            if self.verbose {
+        };
+        if modified(file_path) > document.modified {
+            if self.verbosity.is_verbose() {
                 eprintln!("[DEBUG] file modified since last open, sending didChange: {file_path}");
             }
             self.did_change(file_path)?;
@@ -334,7 +241,7 @@ impl LspSession {
     /// is a no-op (the daemon waits server-side); in direct TCP mode it drains
     /// $/progress notifications for up to `max_wait`.
     pub fn wait_for_index(&mut self, max_wait: Duration) {
-        if self.transport.supports_timeout() {
+        if self.transport.waits_for_idle_here() {
             let result = self.wait_for_idle(max_wait);
             self.last_idle_result = Some(result);
         }
@@ -348,17 +255,15 @@ impl LspSession {
         // Leave the socket read timeout a little longer than the daemon's own
         // deadline so we receive its "timeout" answer rather than an I/O error.
         self.transport.set_read_timeout(Some(max_wait + Duration::from_secs(10)));
-        let resp = self.request(
-            "lsp-client/waitIdle",
-            json!({"timeoutMs": max_wait.as_millis() as u64}),
-        )?;
+        let resp = self.request("lsp-client/waitIdle", json!({"timeoutMs": u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX)}))?;
         let result = &resp["result"];
         // Older daemons answer with a bare string.
         let status = result["status"].as_str().or_else(|| result.as_str()).unwrap_or("idle");
-        let strings = |key: &str| -> Vec<String> {
-            result[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
-        };
-        Ok(WaitOutcome { idle: status != "timeout", import_failures: strings("importFailures"), notes: strings("notes") })
+        Ok(WaitOutcome {
+            idle: status != "timeout",
+            import_failures: strings(&result["importFailures"]).map(str::to_owned).collect(),
+            notes: strings(&result["notes"]).map(str::to_owned).collect(),
+        })
     }
 
     /// Read and discard incoming messages until the server goes quiet and all
@@ -367,7 +272,7 @@ impl LspSession {
     /// This is necessary because servers like kotlin-lsp index asynchronously
     /// after didOpen and return empty results if queried before indexing finishes.
     fn wait_for_idle(&mut self, max_wait: Duration) -> IdleResult {
-        let mut pending: HashSet<serde_json::Value> = HashSet::new();
+        let mut pending: HashSet<Value> = HashSet::new();
         let deadline = Instant::now() + max_wait;
         let mut last_activity = Instant::now();
         let mut any_tokens = false;
@@ -392,10 +297,9 @@ impl LspSession {
                             pending.insert(token.clone());
                         }
                         if let Some(id) = msg.get("id") {
-                            let ack = json!({"jsonrpc":"2.0","id":id,"result":null});
-                            let _ = self.transport.send_raw(&ack.to_string());
+                            let _ = self.transport.send(&protocol::response(id, Value::Null));
                         }
-                        if self.verbose {
+                        if self.verbosity.is_verbose() {
                             eprintln!("[DEBUG] <<< progress token registered");
                         }
                         continue;
@@ -406,14 +310,17 @@ impl LspSession {
                         let token = &msg["params"]["token"];
                         let kind = msg["params"]["value"]["kind"].as_str().unwrap_or("");
                         match kind {
-                            "begin" => { any_tokens = true; pending.insert(token.clone()); }
-                            "end" => { pending.remove(token); }
+                            "begin" => {
+                                any_tokens = true;
+                                pending.insert(token.clone());
+                            }
+                            "end" => {
+                                pending.remove(token);
+                            }
                             _ => {}
                         }
-                        if self.verbose {
-                            let title = msg["params"]["value"]["title"].as_str()
-                                .or_else(|| msg["params"]["value"]["message"].as_str())
-                                .unwrap_or("");
+                        if self.verbosity.is_verbose() {
+                            let title = protocol::progress_text(&msg["params"]["value"]);
                             eprintln!("[DEBUG] <<< $/progress {kind} {title} (pending: {})", pending.len());
                         }
                         // If all tokens resolved, we're done
@@ -423,7 +330,7 @@ impl LspSession {
                         continue;
                     }
 
-                    if self.verbose && !method.is_empty() {
+                    if self.verbosity.is_verbose() && !method.is_empty() {
                         eprintln!("[DEBUG] <<< notification: {method}");
                     }
                 }
@@ -443,44 +350,28 @@ impl LspSession {
         outcome
     }
 
-
-    pub fn hover(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/hover", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn hover(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/hover", at.params())
     }
 
-    pub fn definition(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/definition", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn definition(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/definition", at.params())
     }
 
-    pub fn implementation(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/implementation", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn implementation(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/implementation", at.params())
     }
 
-    pub fn type_definition(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/typeDefinition", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn type_definition(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/typeDefinition", at.params())
     }
 
     /// Call hierarchy in one step: `prepareCallHierarchy` at the position,
     /// then incoming or outgoing calls for each item it returns.  The result
     /// is `{"result": [{"item": <CallHierarchyItem>, "calls": [...]}, ...]}`.
-    pub fn calls(&mut self, file_path: &str, line: u32, col: u32, dir: CallDirection) -> Result<Value> {
-        let prepared = self.request("textDocument/prepareCallHierarchy", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))?;
-        if let Some(err) = prepared.get("error").filter(|e| !e.is_null()) {
+    pub fn calls(&mut self, at: &Place, dir: CallDirection) -> Result<Value> {
+        let prepared = self.request("textDocument/prepareCallHierarchy", at.params())?;
+        if let Some(err) = protocol::error(&prepared) {
             return Ok(json!({"error": err}));
         }
         let method = match dir {
@@ -488,9 +379,10 @@ impl LspSession {
             CallDirection::Outgoing => "callHierarchy/outgoingCalls",
         };
         let mut out = Vec::new();
-        for item in prepared["result"].as_array().cloned().unwrap_or_default() {
+        // `null` when there is no function at the position.
+        for item in prepared["result"].as_array().into_iter().flatten() {
             let resp = self.request(method, json!({"item": item}))?;
-            if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
+            if let Some(err) = protocol::error(&resp) {
                 return Ok(json!({"error": err}));
             }
             out.push(json!({"item": item, "calls": resp["result"]}));
@@ -498,18 +390,14 @@ impl LspSession {
         Ok(json!({"result": out}))
     }
 
-    pub fn references(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/references", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-            "context": {"includeDeclaration": true},
-        }))
+    pub fn references(&mut self, at: &Place) -> Result<Value> {
+        let mut params = at.params();
+        params["context"] = json!({"includeDeclaration": true});
+        self.request("textDocument/references", params)
     }
 
     pub fn document_symbols(&mut self, file_path: &str) -> Result<Value> {
-        self.request("textDocument/documentSymbol", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-        }))
+        self.request("textDocument/documentSymbol", file_params(file_path))
     }
 
     pub fn workspace_symbols(&mut self, query: &str) -> Result<Value> {
@@ -517,107 +405,48 @@ impl LspSession {
     }
 
     pub fn diagnostics(&mut self, file_path: &str) -> Result<Value> {
-        self.request("textDocument/diagnostic", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-        }))
+        self.request("textDocument/diagnostic", file_params(file_path))
     }
 
-    pub fn completion(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/completion", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn completion(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/completion", at.params())
     }
 
-    pub fn signature_help(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
-        self.request("textDocument/signatureHelp", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-        }))
+    pub fn signature_help(&mut self, at: &Place) -> Result<Value> {
+        self.request("textDocument/signatureHelp", at.params())
     }
 
-    pub fn code_action(&mut self, file_path: &str, line: u32, col: u32) -> Result<Value> {
+    pub fn code_action(&mut self, at: &Place) -> Result<Value> {
         // Use a zero-width range at the given position
-        let pos = json!({"line": line, "character": col});
-        self.request("textDocument/codeAction", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "range": {"start": pos, "end": pos},
-            "context": {"diagnostics": []},
-        }))
+        let mut params = file_params(&at.file);
+        params["range"] = json!({"start": at.position(), "end": at.position()});
+        params["context"] = json!({"diagnostics": []});
+        self.request("textDocument/codeAction", params)
     }
 
-    pub fn rename(&mut self, file_path: &str, line: u32, col: u32, new_name: &str) -> Result<Value> {
-        self.request("textDocument/rename", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "position": {"line": line, "character": col},
-            "newName": new_name,
-        }))
+    pub fn rename(&mut self, at: &Place, new_name: &str) -> Result<Value> {
+        let mut params = at.params();
+        params["newName"] = json!(new_name);
+        self.request("textDocument/rename", params)
     }
 
     pub fn semantic_tokens(&mut self, file_path: &str) -> Result<Value> {
-        self.request("textDocument/semanticTokens/full", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-        }))
+        self.request("textDocument/semanticTokens/full", file_params(file_path))
     }
 
-    pub fn inlay_hints(&mut self, file_path: &str, start_line: u32, end_line: u32) -> Result<Value> {
-        self.request("textDocument/inlayHint", json!({
-            "textDocument": {"uri": file_uri(file_path)},
-            "range": {
-                "start": {"line": start_line, "character": 0},
-                "end":   {"line": end_line,   "character": 0},
-            },
-        }))
+    /// `first` and `last` are 1-based lines.
+    pub fn inlay_hints(&mut self, file_path: &str, first: u32, last: u32) -> Result<Value> {
+        let mut params = file_params(file_path);
+        // Up to the start of the line after the last.
+        params["range"] = json!({
+            "start": {"line": first - 1, "character": 0},
+            "end":   {"line": last,      "character": 0},
+        });
+        self.request("textDocument/inlayHint", params)
     }
 
     pub fn shutdown(mut self) {
         let _ = self.request("shutdown", json!({}));
         let _ = self.notify("exit", json!({}));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_error_answer_to_initialize_is_a_refusal_with_its_reason() {
-        let refused = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32803, "message": "Ought to always succeed"}});
-        assert_eq!(
-            initialize_error(&refused).as_deref(),
-            Some("the language server refused to initialize: Ought to always succeed (error -32803)")
-        );
-        assert_eq!(
-            initialize_error(&json!({"error": {}})).as_deref(),
-            Some("the language server refused to initialize: no message")
-        );
-        assert_eq!(initialize_error(&json!({"id": 1, "result": {"capabilities": {}}})), None);
-        assert_eq!(initialize_error(&json!({"id": 1, "result": {}, "error": null})), None);
-    }
-
-    #[test]
-    fn status_is_parsed_from_the_daemon_answer() {
-        let st = DaemonStatus::from_result(&json!({
-            "import": {"state": "problem", "problems": ["project not imported for /p/: no supported build system"]}
-        }));
-        assert_eq!(st.import_state, "problem");
-        assert_eq!(st.import_problems.len(), 1);
-        // An answer without an import section means the server doesn't report one.
-        assert_eq!(DaemonStatus::from_result(&json!({})).import_state, "none");
-    }
-
-    #[test]
-    fn queries_warn_only_when_the_answer_cannot_be_trusted() {
-        let problem = DaemonStatus {
-            import_state: "problem".into(),
-            import_problems: vec!["project not imported for /p/".into()],
-        };
-        assert_eq!(problem.query_warnings(), vec!["Warning: project not imported for /p/".to_string()]);
-        let running = DaemonStatus { import_state: "running".into(), import_problems: vec![] };
-        assert!(running.query_warnings()[0].contains("still running"));
-        for quiet in ["ok", "none"] {
-            let st = DaemonStatus { import_state: quiet.into(), import_problems: vec![] };
-            assert!(st.query_warnings().is_empty(), "{quiet}");
-        }
     }
 }

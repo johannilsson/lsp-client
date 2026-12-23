@@ -1,10 +1,18 @@
+use crate::protocol::write_message;
+use crate::verbosity::Verbosity;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::process::{ChildStdin, ChildStdout};
-use std::process::{Child, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// What came of waiting for data.
+#[derive(PartialEq)]
+enum Fill {
+    Read,
+    TimedOut,
+}
 
 /// Framed LSP message reader — owns a byte accumulator so partial reads work correctly.
 pub struct MessageReader {
@@ -17,15 +25,16 @@ impl MessageReader {
         Self { inner: Box::new(r), buf: Vec::new() }
     }
 
-    /// Returns Ok(true) if data was read, Ok(false) on timeout/WouldBlock, Err on real errors.
-    fn fill(&mut self) -> io::Result<bool> {
+    /// Read what has arrived, waiting no longer than the read timeout (if there is one).
+    fn fill(&mut self) -> io::Result<Fill> {
         let mut tmp = [0u8; 4096];
         match self.inner.read(&mut tmp) {
             Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed connection")),
-            Ok(n) => { self.buf.extend_from_slice(&tmp[..n]); Ok(true) }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                Ok(false)
+            Ok(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                Ok(Fill::Read)
             }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(Fill::TimedOut),
             Err(e) => Err(e),
         }
     }
@@ -35,13 +44,8 @@ impl MessageReader {
             if let Some(msg) = self.try_parse()? {
                 return Ok(msg);
             }
-            match self.fill() {
-                Ok(true) => {}
-                Ok(false) => {
-                    // fill() returns Ok(false) when SO_RCVTIMEO fires — surface it as an error
-                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-                }
-                Err(e) => return Err(e.into()),
+            if self.fill()? == Fill::TimedOut {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
         }
     }
@@ -51,13 +55,9 @@ impl MessageReader {
         if let Some(msg) = self.try_parse()? {
             return Ok(Some(msg));
         }
-        match self.fill() {
-            Ok(false) => Ok(None), // timeout — nothing available
-            Ok(true) => Ok(self.try_parse()?),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                Ok(None)
-            }
-            Err(e) => Err(e.into()),
+        match self.fill()? {
+            Fill::Read => self.try_parse(),
+            Fill::TimedOut => Ok(None),
         }
     }
 
@@ -91,24 +91,23 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Allows setting a read timeout on the underlying socket.
-enum TimeoutCtrl {
+/// What a [`Transport`] talks to.
+enum Peer {
+    /// A server listening on a TCP port. The stream is for setting its read timeout.
     Tcp(TcpStream),
+    /// The daemon. The stream is for setting its read timeout.
     #[cfg(unix)]
-    Unix(std::os::unix::net::UnixStream),
+    Daemon(std::os::unix::net::UnixStream),
+    /// A server we started, over its stdin and stdout, which have no read timeout.
+    Child,
 }
 
-impl TimeoutCtrl {
-    fn set_read_timeout(&self, d: Option<Duration>) {
-        match self {
-            TimeoutCtrl::Tcp(s) => { let _ = s.set_read_timeout(d); }
-            #[cfg(unix)]
-            TimeoutCtrl::Unix(s) => { let _ = s.set_read_timeout(d); }
-        }
-    }
-
-    fn is_tcp(&self) -> bool {
-        matches!(self, TimeoutCtrl::Tcp(_))
+/// What to tell the user when `bin` could not be started.
+pub fn spawn_error(bin: &str, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        format!("'{bin}' not found. Is it installed, and on your PATH?")
+    } else {
+        format!("failed to start {bin}: {e}")
     }
 }
 
@@ -119,12 +118,11 @@ pub struct AutoStart<'a> {
     pub args: Option<Vec<String>>,
 }
 
-/// Owns the transport I/O and optionally a child process (for stdio mode).
+/// A connection to a language server, or to the daemon that runs one.
 pub struct Transport {
     pub reader: MessageReader,
-    pub writer: Box<dyn Write>,
-    timeout_ctrl: Option<TimeoutCtrl>,
-    _child: Option<Child>,
+    writer: Box<dyn Write>,
+    peer: Peer,
 }
 
 impl Transport {
@@ -133,12 +131,7 @@ impl Transport {
     /// `server_bin` is optional. If `None` and the connection is refused, an error is
     /// returned immediately. If `Some`, the server is spawned with `--socket host:port
     /// --multi-client` and the client polls until it becomes ready (up to 30 s).
-    pub fn tcp_with_autostart(
-        host: &str,
-        port: u16,
-        server: Option<AutoStart<'_>>,
-        verbose: bool,
-    ) -> Result<Self> {
+    pub fn tcp_with_autostart(host: &str, port: u16, server: Option<AutoStart<'_>>, verbosity: Verbosity) -> Result<Self> {
         match TcpStream::connect((host, port)) {
             Ok(stream) => Self::from_tcp(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -157,36 +150,20 @@ impl Transport {
                     )
                     .into());
                 };
-                if verbose {
+                if verbosity.is_verbose() {
                     eprintln!("[DEBUG] Connection refused, starting {bin}...");
                 }
                 eprintln!("No server listening on {host}:{port} — starting {bin}...");
 
-                Command::new(bin)
-                    .args(&args)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| {
-                        if e.kind() == io::ErrorKind::NotFound {
-                            format!("'{bin}' not found. Is it installed, and on your PATH?")
-                        } else {
-                            e.to_string()
-                        }
-                    })?;
+                Command::new(bin).args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| spawn_error(bin, &e))?;
 
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     std::thread::sleep(Duration::from_secs(2));
                     match TcpStream::connect((host, port)) {
                         Ok(stream) => return Self::from_tcp(stream),
-                        Err(_) if Instant::now() < deadline => continue,
-                        Err(_) => {
-                            return Err(format!(
-                                "{bin} did not become ready on {host}:{port} within 30s"
-                            )
-                            .into())
-                        }
+                        Err(_) if Instant::now() < deadline => {}
+                        Err(_) => return Err(format!("{bin} did not become ready on {host}:{port} within 30s").into()),
                     }
                 }
             }
@@ -197,13 +174,8 @@ impl Transport {
     fn from_tcp(stream: TcpStream) -> Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let writer = stream.try_clone()?;
-        let timeout_ctrl = stream.try_clone()?;
-        Ok(Self {
-            reader: MessageReader::new(stream),
-            writer: Box::new(writer),
-            timeout_ctrl: Some(TimeoutCtrl::Tcp(timeout_ctrl)),
-            _child: None,
-        })
+        let peer = Peer::Tcp(stream.try_clone()?);
+        Ok(Self { reader: MessageReader::new(stream), writer: Box::new(writer), peer })
     }
 
     /// Spawn an LSP server and communicate over its stdin/stdout.
@@ -214,63 +186,46 @@ impl Transport {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    format!("'{server_bin}' not found. Is it installed, and on your PATH?")
-                } else {
-                    e.to_string()
-                }
-            })?;
+            .map_err(|e| spawn_error(server_bin, &e))?;
 
-        let stdin: ChildStdin = child.stdin.take().unwrap();
-        let stdout: ChildStdout = child.stdout.take().unwrap();
+        let stdin: ChildStdin = child.stdin.take().expect("spawned with stdin piped");
+        let stdout: ChildStdout = child.stdout.take().expect("spawned with stdout piped");
 
-        Ok(Self {
-            reader: MessageReader::new(stdout),
-            writer: Box::new(stdin),
-            timeout_ctrl: None,
-            _child: Some(child),
-        })
+        Ok(Self { reader: MessageReader::new(stdout), writer: Box::new(stdin), peer: Peer::Child })
     }
 
     /// Connect to a running lsp-client daemon over a Unix domain socket.
     ///
-    /// `supports_timeout()` returns false for Unix socket connections so that
+    /// `waits_for_idle_here()` returns false for Unix socket connections so that
     /// `LspSession` does not call `wait_for_idle` on the client side (the daemon
     /// handles idle detection internally).  However, an explicit `--timeout` flag
     /// will still apply via `set_read_timeout` to cap hanging requests.
     #[cfg(unix)]
     pub fn unix_socket(path: &str) -> Result<Self> {
         use std::os::unix::net::UnixStream;
-        let stream = UnixStream::connect(path)
-            .map_err(|e| format!("cannot connect to daemon socket {path}: {e}"))?;
+        let stream = UnixStream::connect(path).map_err(|e| format!("cannot connect to daemon socket {path}: {e}"))?;
         let writer = stream.try_clone()?;
-        let timeout_ctrl = stream.try_clone()?;
-        Ok(Self {
-            reader: MessageReader::new(stream),
-            writer: Box::new(writer),
-            timeout_ctrl: Some(TimeoutCtrl::Unix(timeout_ctrl)),
-            _child: None,
-        })
+        let peer = Peer::Daemon(stream.try_clone()?);
+        Ok(Self { reader: MessageReader::new(stream), writer: Box::new(writer), peer })
     }
 
     pub fn set_read_timeout(&self, d: Option<Duration>) {
-        if let Some(ctrl) = &self.timeout_ctrl {
-            ctrl.set_read_timeout(d);
-        }
+        // A timeout that cannot be set only means waiting longer.
+        let _ = match &self.peer {
+            Peer::Tcp(stream) => stream.set_read_timeout(d),
+            #[cfg(unix)]
+            Peer::Daemon(stream) => stream.set_read_timeout(d),
+            Peer::Child => Ok(()),
+        };
     }
 
-    /// Returns true if this transport should trigger wait_for_idle (TCP mode only).
-    /// Unix socket connections skip client-side idle detection; the daemon handles it.
-    pub fn supports_timeout(&self) -> bool {
-        self.timeout_ctrl.as_ref().map(|c| c.is_tcp()).unwrap_or(false)
+    /// Whether the client itself waits until the server is idle, which needs a read
+    /// timeout: only over TCP. The daemon waits on its side.
+    pub fn waits_for_idle_here(&self) -> bool {
+        matches!(self.peer, Peer::Tcp(_))
     }
 
-    pub fn send_raw(&mut self, body: &str) -> Result<()> {
-        let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.writer.write_all(header.as_bytes())?;
-        self.writer.write_all(body.as_bytes())?;
-        self.writer.flush()?;
-        Ok(())
+    pub fn send(&mut self, msg: &serde_json::Value) -> io::Result<()> {
+        write_message(self.writer.as_mut(), msg)
     }
 }

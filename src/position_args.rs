@@ -6,13 +6,23 @@
 //!   on that line.
 
 use crate::position::identifiers;
+use crate::text::line_at;
 use std::collections::HashSet;
 
 /// Query subcommands that take `<file> <line> <col>`.
 const POSITION_COMMANDS: &[&str] = &[
-    "hover", "definition", "implementation", "type-definition", "incoming-calls",
-    "outgoing-calls", "references", "completion", "signature-help", "code-action",
-    "rename", "context",
+    "hover",
+    "definition",
+    "implementation",
+    "type-definition",
+    "incoming-calls",
+    "outgoing-calls",
+    "references",
+    "completion",
+    "signature-help",
+    "code-action",
+    "rename",
+    "context",
 ];
 
 /// Arguments rewritten for clap, and a note to print (which occurrence of a
@@ -23,39 +33,46 @@ pub struct Expanded {
     pub note: Option<String>,
 }
 
+/// A place written as one argument: `path:line:col` or `path:line`.
+struct Location {
+    path: String,
+    line: String,
+    col: Option<String>,
+}
+
 /// Split `path:line:col` or `path:line`, unless a file by that very name exists.
-fn split_location(token: &str, exists: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+fn split_location(token: &str, exists: &dyn Fn(&str) -> bool) -> Option<Location> {
     if exists(token) {
         return None;
     }
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let mut parts = token.rsplitn(3, ':');
-    let last = parts.next()?;
-    let mid = parts.next()?;
-    match parts.next() {
-        Some(path) if !path.is_empty() && numeric(mid) && numeric(last) => {
-            Some(vec![path.to_owned(), mid.to_owned(), last.to_owned()])
-        }
-        _ => {
-            // `path:line`; `mid` is then the rest of the path, with its colons.
-            let path = token.rsplit_once(':').map(|(p, _)| p)?;
-            (!path.is_empty() && numeric(last)).then(|| vec![path.to_owned(), last.to_owned()])
-        }
-    }
+    let number = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.to_owned());
+    let (rest, last) = token.rsplit_once(':')?;
+    let last = number(last)?;
+    // Otherwise `path:line`: what is before the last colon is the path, with its colons.
+    let with_col = rest.rsplit_once(':').filter(|(path, _)| !path.is_empty());
+    let (path, line, col) = match with_col.and_then(|(path, line)| Some((path, number(line)?))) {
+        Some((path, line)) => (path, line, Some(last)),
+        None => (rest, last, None),
+    };
+    (!path.is_empty()).then(|| Location { path: path.to_owned(), line, col })
 }
 
-/// 1-based column of the first `name` on 1-based `line` of `text`, as a whole
-/// identifier, and how many times it is there.
-pub fn find_symbol(text: &str, line: u32, name: &str) -> Result<(u32, usize), String> {
-    let src = text
-        .lines()
-        .nth((line as usize).wrapping_sub(1))
-        .ok_or_else(|| format!("line {line} is past the end of the file"))?;
-    let hits: Vec<usize> = identifiers(src).into_iter().filter(|(_, w)| w == name).map(|(c, _)| c).collect();
-    match hits.first() {
-        Some(&start) => Ok((start as u32 + 1, hits.len())),
-        None => Err(format!("`{name}` is not on line {line}: {}", src.trim())),
-    }
+/// Where a `--symbol` is on its line.
+#[derive(Debug, PartialEq)]
+struct Occurrence {
+    /// 1-based column of the first one.
+    col: u32,
+    /// How many there are.
+    count: usize,
+}
+
+/// Find `name` on 1-based `line` of `text`, as a whole identifier.
+fn find_symbol(text: &str, line: u32, name: &str) -> Result<Occurrence, String> {
+    let src = line_at(text, line).ok_or_else(|| format!("line {line} is past the end of the file"))?;
+    let starts: Vec<usize> = identifiers(src).into_iter().filter(|word| word.text == name).map(|word| word.start).collect();
+    let first = starts.first().ok_or_else(|| format!("`{name}` is not on line {line}: {}", src.trim()))?;
+    let col = u32::try_from(first + 1).map_err(|_| format!("line {line} is too long"))?;
+    Ok(Occurrence { col, count: starts.len() })
 }
 
 /// Rewrite `args` (as from `std::env::args`) for clap. `value_flags` are the
@@ -100,9 +117,7 @@ pub fn expand(
         }
     }
 
-    let is_position_query = positions.len() >= 2
-        && out[positions[0]] == "query"
-        && POSITION_COMMANDS.contains(&out[positions[1]].as_str());
+    let is_position_query = positions.len() >= 2 && out[positions[0]] == "query" && POSITION_COMMANDS.contains(&out[positions[1]].as_str());
     if !is_position_query {
         if symbol.is_some() {
             return Err("--symbol only goes with a position query (hover, definition, references, …)".into());
@@ -115,9 +130,9 @@ pub fn expand(
 
     // `file:line:col` / `file:line`.
     let mut after_file = positions.len() - 3; // positionals after the file
-    if let Some(parts) = split_location(&out[file_at], exists) {
-        after_file += parts.len() - 1;
-        out.splice(file_at..=file_at, parts);
+    if let Some(Location { path, line, col }) = split_location(&out[file_at], exists) {
+        after_file += 1 + usize::from(col.is_some());
+        out.splice(file_at..=file_at, [path, line].into_iter().chain(col));
     }
 
     let Some(name) = symbol else {
@@ -125,7 +140,7 @@ pub fn expand(
     };
     // With --symbol: the file and the line, then (for rename) the new name.
     let command = out[positions[1]].clone();
-    let extra = if command == "rename" { 1 } else { 0 };
+    let extra = usize::from(command == "rename");
     if after_file == 0 {
         return Err("--symbol needs the line: <file> <line> --symbol <name>, or <file>:<line> --symbol <name>".into());
     }
@@ -135,11 +150,9 @@ pub fn expand(
     let file = out[file_at].clone();
     let line: u32 = out[file_at + 1].parse().map_err(|_| format!("not a line number: {}", out[file_at + 1]))?;
     let text = read(&file).ok_or_else(|| format!("cannot read {file}"))?;
-    let (col, count) = find_symbol(&text, line, &name).map_err(|e| format!("{file}: {e}"))?;
+    let Occurrence { col, count } = find_symbol(&text, line, &name).map_err(|e| format!("{file}: {e}"))?;
     out.insert(file_at + 2, col.to_string());
-    let note = (count > 1).then(|| {
-        format!("Note: `{name}` is on line {line} {count} times; using the first, at {line}:{col}.")
-    });
+    let note = (count > 1).then(|| format!("Note: `{name}` is on line {line} {count} times; using the first, at {line}:{col}."));
     Ok(Expanded { args: out, note })
 }
 
@@ -151,12 +164,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<Expanded, String> {
         let flags: HashSet<String> = ["--root".to_owned()].into();
-        expand(
-            args.iter().map(|s| s.to_string()).collect(),
-            &flags,
-            &|_| Some(SRC.to_owned()),
-            &|p| p == "weird:1",
-        )
+        expand(args.iter().map(ToString::to_string).collect(), &flags, &|_| Some(SRC.to_owned()), &|p| p == "weird:1")
     }
 
     fn args(e: Result<Expanded, String>) -> Vec<String> {
@@ -172,10 +180,7 @@ mod tests {
     #[test]
     fn file_line_col_is_split() {
         assert_eq!(args(run(&["x", "query", "hover", "src/a.rs:2:9"])), ["query", "hover", "src/a.rs", "2", "9"]);
-        assert_eq!(
-            args(run(&["x", "query", "rename", "a.rs:2:9", "sum"])),
-            ["query", "rename", "a.rs", "2", "9", "sum"]
-        );
+        assert_eq!(args(run(&["x", "query", "rename", "a.rs:2:9", "sum"])), ["query", "rename", "a.rs", "2", "9", "sum"]);
     }
 
     #[test]

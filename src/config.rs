@@ -17,20 +17,24 @@ pub struct FileConfig {
     pub root: Option<String>,
 }
 
+/// A `.lsp-client.toml`, and the directory it is in.
+pub struct FoundConfig {
+    pub dir: PathBuf,
+    pub config: FileConfig,
+}
+
 /// Walk up from `start_dir` looking for `.lsp-client.toml`.
-/// Returns the config file path and parsed config if found.
-pub fn find_config(start_dir: &str) -> Option<(PathBuf, FileConfig)> {
+pub fn find_config(start_dir: &str) -> Option<FoundConfig> {
     let mut dir = Path::new(start_dir);
     loop {
         let candidate = dir.join(".lsp-client.toml");
         if candidate.exists() {
-            let contents = std::fs::read_to_string(&candidate).ok()?;
-            let config: FileConfig = toml::from_str(&contents)
-                .map_err(|e| {
-                    eprintln!("Warning: failed to parse {}: {e}", candidate.display());
-                })
+            let contents = std::fs::read_to_string(&candidate)
+                .inspect_err(|e| eprintln!("Warning: failed to read {}: {e}", candidate.display()))
                 .ok()?;
-            return Some((candidate, config));
+            let config =
+                toml::from_str(&contents).inspect_err(|e| eprintln!("Warning: failed to parse {}: {e}", candidate.display())).ok()?;
+            return Some(FoundConfig { dir: dir.to_owned(), config });
         }
         dir = dir.parent()?;
     }

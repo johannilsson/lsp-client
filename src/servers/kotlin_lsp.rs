@@ -9,8 +9,11 @@
 //! 271.2085.0), so everything that depends on them is here, and only runs when
 //! this profile is in use.
 
-use super::{ServerFacts, ServerProfile};
-use serde_json::Value;
+use super::{ImportState, ServerFacts, ServerProfile};
+use crate::protocol::{as_index, line_col, strings, uri_to_path};
+use crate::text::{first_chars, is_ident, read_tail, replace_links};
+use serde_json::{Value, json};
+use std::path::Path;
 
 /// True if `serverInfo.name` from `initialize` is kotlin-lsp's
 /// ("IntelliJ Language Server by JetBrains").
@@ -22,7 +25,7 @@ pub fn is_kotlin_lsp(server_info_name: Option<&str>) -> bool {
 /// the Homebrew/standalone `kotlin-lsp`, its old `kotlin-lsp.sh`, or the
 /// `intellij-server` binary inside the archive.
 pub fn is_kotlin_lsp_binary(bin: &str) -> bool {
-    let name = std::path::Path::new(bin).file_name().and_then(|n| n.to_str()).unwrap_or(bin);
+    let name = Path::new(bin).file_name().and_then(|n| n.to_str()).unwrap_or(bin);
     matches!(name, "kotlin-lsp" | "kotlin-lsp.sh" | "intellij-server")
 }
 
@@ -32,6 +35,30 @@ pub struct KotlinLsp {
     /// `intellij/workspaceImportStatus` (`blockedFolders`). Its outcome message
     /// names the reason; the build tools it found (`candidates`) are only here.
     blocked: Vec<Value>,
+}
+
+impl KotlinLsp {
+    /// One message per folder of a finished import that was not imported.
+    fn import_problems(&self, folders: &Value, server_log: Option<&str>) -> Vec<String> {
+        // The cause is in the server log, above its "sync failed" line.
+        let cause = server_log.and_then(|log| read_tail(Path::new(log), 512 * 1024).ok()).and_then(|tail| failure_cause(&tail.text));
+        let mut problems = Vec::new();
+        for folder in folders.as_array().into_iter().flatten() {
+            let uri = folder["folderUri"].as_str().unwrap_or("?");
+            let message = folder["message"].as_str().unwrap_or("import failed");
+            let problem = match folder["status"].as_str() {
+                Some("BLOCKED") => {
+                    let blocked = self.blocked.iter().find(|b| b["folderUri"].as_str() == Some(uri));
+                    let candidates = blocked.map_or_default(|b| strings(&b["candidates"]).collect());
+                    ImportProblem::Blocked { reason: message, candidates }
+                }
+                Some("FAILED") => ImportProblem::Failed { message, cause: cause.as_deref(), server_log },
+                _ => continue,
+            };
+            problems.push(problem.describe(uri_to_path(uri)));
+        }
+        problems
+    }
 }
 
 impl ServerProfile for KotlinLsp {
@@ -55,51 +82,21 @@ impl ServerProfile for KotlinLsp {
             // `initialized` and may report no `$/progress` at all, so from now on
             // being idle also means the import has finished.
             Some("intellij/workspaceImportStatus") => {
-                if !facts.import.finished {
-                    facts.import.expected = true;
+                if !matches!(facts.import, ImportState::Finished { .. }) {
+                    facts.import.start();
                 }
                 if let Some(blocked) = msg["params"]["blockedFolders"].as_array() {
-                    self.blocked = blocked.clone();
+                    self.blocked.clone_from(blocked);
                 }
             }
             // "The import is at <phase>, and this is how each folder went."
             Some("intellij/workspaceImportState") => {
                 let params = &msg["params"];
-                facts.import.expected = true;
-                facts.import.finished = params["phase"].as_str() == Some("FINISHED");
-                if facts.import.finished {
-                    let server_log = facts.server_log.clone();
-                    // The cause is in the server log, above its "sync failed" line.
-                    let cause = server_log
-                        .as_deref()
-                        .and_then(|log| read_tail(log, 512 * 1024))
-                        .and_then(|text| failure_cause(&text));
-                    facts.import.failures = params["folders"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|f| matches!(f["status"].as_str(), Some("FAILED" | "BLOCKED")))
-                        .map(|f| {
-                            let folder = f["folderUri"].as_str().unwrap_or("?");
-                            let candidates: Vec<String> = self
-                                .blocked
-                                .iter()
-                                .find(|b| b["folderUri"].as_str() == Some(folder))
-                                .and_then(|b| b["candidates"].as_array())
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|c| c.as_str().map(str::to_owned))
-                                .collect();
-                            describe_import_problem(
-                                f["status"].as_str().unwrap_or("FAILED"),
-                                folder,
-                                f["message"].as_str().unwrap_or("import failed"),
-                                &candidates,
-                                server_log.as_deref(),
-                                cause.as_deref(),
-                            )
-                        })
-                        .collect();
+                if params["phase"].as_str() == Some("FINISHED") {
+                    let problems = self.import_problems(&params["folders"], facts.server_log.as_deref());
+                    facts.import = ImportState::Finished { problems };
+                } else {
+                    facts.import.start();
                 }
             }
             _ => {}
@@ -110,40 +107,12 @@ impl ServerProfile for KotlinLsp {
     /// ["<uri>",line,col]` (percent-encoded), which a command line cannot follow:
     /// show the place as `text (path:line:col)` instead.
     fn rewrite_hover(&self, markdown: String) -> String {
-        const LINK: &str = "](command:jetbrains.navigateToLocation?";
-        let mut out = String::with_capacity(markdown.len());
-        let mut rest = markdown.as_str();
-        while let Some(i) = rest.find(LINK) {
-            let (Some(open), Some(close)) = (rest[..i].rfind('['), rest[i..].find(')').map(|j| i + j)) else {
-                break;
-            };
-            let args = &rest[i + LINK.len()..close];
-            let place = match serde_json::from_str::<Value>(&percent_decode(args)) {
-                Ok(Value::Array(a)) => match (
-                    a.first().and_then(|v| v.as_str()),
-                    a.get(1).and_then(|v| v.as_u64()),
-                    a.get(2).and_then(|v| v.as_u64()),
-                ) {
-                    (Some(uri), Some(line), Some(col)) => {
-                        Some(format!(" ({}:{}:{})", uri.strip_prefix("file://").unwrap_or(uri), line + 1, col + 1))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(place) = place else {
-                // Not the shape we know: leave it for the generic clean-up.
-                out.push_str(&rest[..close + 1]);
-                rest = &rest[close + 1..];
-                continue;
-            };
-            out.push_str(&rest[..open]);
-            out.push_str(&rest[open + 1..i]);
-            out.push_str(&place);
-            rest = &rest[close + 1..];
-        }
-        out.push_str(rest);
-        out
+        replace_links(&markdown, "command:jetbrains.navigateToLocation?", |text, args| {
+            // Not the shape we know: leave it for the generic clean-up.
+            let args: Value = serde_json::from_str(&percent_decode(args)).ok()?;
+            let place = line_col(&json!({"line": args.get(1)?, "character": args.get(2)?}))?;
+            Some(format!("{text} ({}:{place})", uri_to_path(args.get(0)?.as_str()?)))
+        })
     }
 
     /// On Android the server also lists every declaration from the project's own
@@ -154,7 +123,7 @@ impl ServerProfile for KotlinLsp {
         !(uri.starts_with("jar:") && uri.contains("/build/intermediates/"))
     }
 
-    /// Compose names UI functions in UpperCase on purpose, and Android Studio does
+    /// Compose names UI functions in `UpperCase` on purpose, and Android Studio does
     /// not report it, but the server warns `Function name 'Foo' should start with a
     /// lowercase letter` (inspection `FunctionName`) for every one. Leave out those
     /// on `@Composable` functions; every other diagnostic is kept.
@@ -162,14 +131,11 @@ impl ServerProfile for KotlinLsp {
         if diagnostic["code"].as_str() != Some("FunctionName") {
             return true;
         }
-        let (Some(source), Some(line), Some(col)) = (
-            source,
-            diagnostic["range"]["start"]["line"].as_u64(),
-            diagnostic["range"]["start"]["character"].as_u64(),
-        ) else {
+        let start = &diagnostic["range"]["start"];
+        let (Some(source), Some(line), Some(col)) = (source, as_index(&start["line"]), as_index(&start["character"])) else {
             return true;
         };
-        !is_composable_declaration(source, line as usize, col as usize)
+        !is_composable_declaration(source, line, col)
     }
 
     /// kotlin-lsp does not run the build, so sources the build generates
@@ -216,11 +182,7 @@ impl ServerProfile for KotlinLsp {
             return None;
         }
         let want = build_tool.map(str::to_lowercase).filter(|t| !t.is_empty())?;
-        params["actions"]
-            .as_array()?
-            .iter()
-            .find(|a| a["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want)))
-            .cloned()
+        params["actions"].as_array()?.iter().find(|a| a["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want))).cloned()
     }
 }
 
@@ -233,17 +195,6 @@ fn is_build_tool_question(params: &Value) -> bool {
             t.contains("gradle") || t.contains("maven")
         })
     })
-}
-
-/// The last `max` bytes of the file at `path`, as text.
-fn read_tail(path: &str, max: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The message of a log line, without IntelliJ's `date time [ms] LEVEL - logger - `
@@ -285,31 +236,34 @@ fn exception_message(line: &str) -> &str {
 /// prints warnings it continues after, such as `Could not start the FSEvents
 /// stream` from its file watching (#50); these are never the cause.
 fn failure_cause(log: &str) -> Option<String> {
+    const NOISE: &[&str] = &["Could not start the FSEvents stream"];
+    const CAUSES: &[&str] = &["failed for", "error:", "Exception:", "Could not "];
     let lines: Vec<&str> = log.lines().collect();
     let is_marker = |l: &str| l.contains("Unable to import") || l.contains("Gradle sync failed");
     let end = lines.iter().rposition(|l| is_marker(l))?;
     let start = lines[..end].iter().rposition(|l| l.contains("Importing with")).map_or(0, |i| i + 1);
-    const NOISE: &[&str] = &["Could not start the FSEvents stream"];
-    let msgs: Vec<&str> = lines[start..end]
+    let messages: Vec<&str> = lines[start..end]
         .iter()
         .map(|l| log_message(l))
         .filter(|m| !m.is_empty() && !is_marker(m) && !NOISE.iter().any(|n| m.contains(n)))
         .collect();
 
-    let compiler_error = msgs.iter().find(|m| m.starts_with("e: ")).copied();
-    let what_went_wrong = || msgs.iter().rposition(|m| *m == "* What went wrong:").and_then(|i| {
-        let block: Vec<&str> = msgs[i + 1..].iter().copied().take_while(|m| !m.starts_with("* ")).collect();
-        let innermost = block.iter().rev().find(|m| m.starts_with('>')).map(|m| m.trim_start_matches(['>', ' ']));
-        innermost.or(block.first().copied())
-    });
-    let caused_by = || msgs.iter().rev().find(|m| m.starts_with("Caused by:")).map(|m| exception_message(m));
-    const CAUSES: &[&str] = &["failed for", "error:", "Exception:", "Could not "];
-    let pattern = || CAUSES.iter().find_map(|c| msgs.iter().find(|m| m.contains(c))).copied();
+    let compiler_error = || messages.iter().find(|m| m.starts_with("e: ")).copied();
+    let caused_by = || messages.iter().rfind(|m| m.starts_with("Caused by:")).map(|m| exception_message(m));
+    let pattern = || CAUSES.iter().find_map(|c| messages.iter().find(|m| m.contains(c))).copied();
+    let cause = compiler_error().or_else(|| what_went_wrong(&messages)).or_else(caused_by).or_else(pattern)?;
 
-    compiler_error.or_else(what_went_wrong).or_else(caused_by).or_else(pattern).map(|m| {
-        let cut = m.char_indices().nth(300).map_or(m.len(), |(i, _)| i);
-        if cut < m.len() { format!("{}…", &m[..cut]) } else { m.to_owned() }
-    })
+    let start = first_chars(cause, 300);
+    Some(if start.len() < cause.len() { format!("{start}…") } else { cause.to_owned() })
+}
+
+/// The innermost `> ` line of the last `* What went wrong:` in Gradle's output, or the
+/// first line there if none starts that way.
+fn what_went_wrong<'a>(messages: &[&'a str]) -> Option<&'a str> {
+    let heading = messages.iter().rposition(|m| *m == "* What went wrong:")?;
+    let block: Vec<&str> = messages[heading + 1..].iter().copied().take_while(|m| !m.starts_with("* ")).collect();
+    let innermost = block.iter().rfind(|m| m.starts_with('>')).map(|m| m.trim_start_matches(['>', ' ']));
+    innermost.or_else(|| block.first().copied())
 }
 
 /// Decode `%XX` escapes (as in a URI query string).
@@ -340,7 +294,7 @@ fn mentions_composable(text: &str) -> bool {
     text.match_indices(NAME).any(|(i, _)| {
         let before = &text[..i];
         let after = text[i + NAME.len()..].chars().next();
-        let boundary = after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let boundary = after.is_none_or(|c| !is_ident(c));
         let annotated = before.contains('@') && (before.ends_with('@') || before.ends_with('.'));
         boundary && annotated
     })
@@ -357,8 +311,7 @@ fn is_composable_declaration(source: &str, line: usize, col: usize) -> bool {
     let Some(&decl) = lines.get(line) else {
         return false;
     };
-    let prefix_end = decl.char_indices().nth(col).map_or(decl.len(), |(i, _)| i);
-    if mentions_composable(&decl[..prefix_end]) {
+    if mentions_composable(first_chars(decl, col)) {
         return true;
     }
     for above in lines[..line].iter().rev().take(12) {
@@ -373,54 +326,62 @@ fn is_composable_declaration(source: &str, line: usize, col: usize) -> bool {
     false
 }
 
-/// Human-readable explanation of why a folder was not imported.  `status` and
-/// `message` come from `intellij/workspaceImportState` (`FAILED` or
-/// `BLOCKED`); for blocked folders `message` is the reason id and
-/// `candidates` are the build tools the server found.
-fn describe_import_problem(
-    status: &str,
-    folder: &str,
-    message: &str,
-    candidates: &[String],
-    server_log: Option<&str>,
-    cause: Option<&str>,
-) -> String {
-    let path = folder.strip_prefix("file://").unwrap_or(folder);
-    if status != "BLOCKED" {
-        let log = match server_log {
-            Some(log) => format!("server log: {log}"),
-            None => "see the server log (--verbose prints its path)".to_string(),
-        };
-        let cause = cause.map(|c| format!(" (cause, from the server log: {c})")).unwrap_or_default();
-        return format!("project import failed for {path}: {message}{cause}. Results will be incomplete; {log}");
-    }
-    let why = match message {
-        "ambiguousBuildSystem" => format!(
-            "more than one build tool found ({}); choose one with --build-tool or `build_tool` in .lsp-client.toml",
-            candidates.join(", ")
-        ),
-        "noBuildSystemFound" => "no supported build system found in the project root".to_string(),
-        "noProjectInRoot" => "no project found in the root folder".to_string(),
-        "noProjectAtConfiguredPath" => "no project at the configured path".to_string(),
-        "cannotResolveConfiguredPath" | "cannotResolveFolderPath" => "the folder path could not be resolved".to_string(),
-        "unknownBuildTool" => "unknown build tool".to_string(),
-        other => other.to_string(),
-    };
-    format!("project not imported for {path}: {why}. Results will be limited to file-level queries.")
+/// Why a folder was not imported, from `intellij/workspaceImportState`.
+enum ImportProblem<'a> {
+    /// The server did not try. `candidates` are the build tools it found.
+    Blocked { reason: &'a str, candidates: Vec<&'a str> },
+    /// The server tried. `cause` is what its log says went wrong, if that was found.
+    Failed { message: &'a str, cause: Option<&'a str>, server_log: Option<&'a str> },
 }
 
+impl ImportProblem<'_> {
+    /// An explanation for people of why the folder at `path` was not imported.
+    fn describe(&self, path: &str) -> String {
+        let (reason, candidates) = match self {
+            ImportProblem::Failed { message, cause, server_log } => {
+                let log = match server_log {
+                    Some(log) => format!("server log: {log}"),
+                    None => "see the server log (--verbose prints its path)".to_string(),
+                };
+                let cause = cause.map_or_default(|c| format!(" (cause, from the server log: {c})"));
+                return format!("project import failed for {path}: {message}{cause}. Results will be incomplete; {log}");
+            }
+            ImportProblem::Blocked { reason, candidates } => (*reason, candidates),
+        };
+        let why = match reason {
+            "ambiguousBuildSystem" => format!(
+                "more than one build tool found ({}); choose one with --build-tool or `build_tool` in .lsp-client.toml",
+                candidates.join(", ")
+            ),
+            "noBuildSystemFound" => "no supported build system found in the project root".to_string(),
+            "noProjectInRoot" => "no project found in the root folder".to_string(),
+            "noProjectAtConfiguredPath" => "no project at the configured path".to_string(),
+            "cannotResolveConfiguredPath" | "cannotResolveFolderPath" => "the folder path could not be resolved".to_string(),
+            "unknownBuildTool" => "unknown build tool".to_string(),
+            other => other.to_string(),
+        };
+        format!("project not imported for {path}: {why}. Results will be limited to file-level queries.")
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::servers;
-    use serde_json::json;
 
     fn state(phase: &str, status: &str, message: &str) -> Value {
         json!({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {
             "phase": phase,
             "folders": [{"folderUri": "file:///p/", "message": message, "status": status}],
         }})
+    }
+
+    /// The one problem of an import that has finished.
+    fn finished_problem(facts: &ServerFacts) -> &str {
+        match &facts.import {
+            ImportState::Finished { problems } if problems.len() == 1 => &problems[0],
+            other => panic!("{other:?}"),
+        }
     }
 
     fn buttons() -> Value {
@@ -432,11 +393,14 @@ mod tests {
         let mut kt = KotlinLsp::default();
         let mut facts = ServerFacts::default();
         kt.on_message(&json!({"method": "intellij/workspaceImportStatus", "params": {}}), &mut facts);
-        assert!(facts.import.expected && !facts.import.finished);
+        assert_eq!(facts.import, ImportState::Running { earlier_problems: vec![] });
         kt.on_message(&state("FINISHED", "FAILED", "Gradle sync failed"), &mut facts);
-        assert!(facts.import.finished);
-        assert_eq!(facts.import.failures.len(), 1);
-        assert!(facts.import.failures[0].contains("Gradle sync failed"), "{:?}", facts.import.failures);
+        assert!(finished_problem(&facts).contains("Gradle sync failed"), "{:?}", facts.import);
+        // A status after the end does not announce another import; a state that is not the end does.
+        kt.on_message(&json!({"method": "intellij/workspaceImportStatus", "params": {}}), &mut facts);
+        assert_eq!(facts.import.name(), "problem");
+        kt.on_message(&state("RUNNING", "", ""), &mut facts);
+        assert_eq!(facts.import.name(), "running");
     }
 
     #[test]
@@ -444,7 +408,7 @@ mod tests {
         let mut kt = KotlinLsp::default();
         let mut facts = ServerFacts::default();
         kt.on_message(&state("FINISHED", "SUCCESS", ""), &mut facts);
-        assert!(facts.import.finished && facts.import.failures.is_empty());
+        assert_eq!(facts.import, ImportState::Finished { problems: vec![] });
     }
 
     #[test]
@@ -458,7 +422,7 @@ mod tests {
             &mut facts,
         );
         kt.on_message(&state("FINISHED", "BLOCKED", "ambiguousBuildSystem"), &mut facts);
-        let text = &facts.import.failures[0];
+        let text = finished_problem(&facts);
         assert!(text.contains("/p/") && text.contains("gradle, maven") && text.contains("--build-tool"), "{text}");
     }
 
@@ -468,7 +432,7 @@ mod tests {
         let mut facts = ServerFacts::default();
         kt.on_message(&json!({"method": "window/logMessage", "params": {"message": "hi"}}), &mut facts);
         kt.on_message(&json!({"id": 3, "result": null}), &mut facts);
-        assert!(!facts.import.expected);
+        assert_eq!(facts.import, ImportState::NotReported);
     }
 
     #[test]
@@ -478,7 +442,7 @@ mod tests {
         let mut generic = servers::generic();
         generic.on_message(&state("FINISHED", "FAILED", "x"), &mut facts);
         generic.on_message(&json!({"method": "intellij/workspaceImportStatus", "params": {}}), &mut facts);
-        assert!(!facts.import.expected && !facts.import.finished && facts.import.failures.is_empty());
+        assert_eq!(facts.import, ImportState::NotReported);
         // ... and its questions are not answered either.
         let answer = generic.answer_request("window/showMessageRequest", &buttons(), Some("gradle"));
         assert_eq!(answer, None);
@@ -487,15 +451,9 @@ mod tests {
     #[test]
     fn the_build_tool_answers_the_matching_button() {
         let mut kt = KotlinLsp::default();
-        assert_eq!(
-            kt.answer_request("window/showMessageRequest", &buttons(), Some("maven")),
-            Some(json!({"title": "Use Maven"}))
-        );
+        assert_eq!(kt.answer_request("window/showMessageRequest", &buttons(), Some("maven")), Some(json!({"title": "Use Maven"})));
         // Case-insensitive.
-        assert_eq!(
-            kt.answer_request("window/showMessageRequest", &buttons(), Some("Gradle")),
-            Some(json!({"title": "Use Gradle"}))
-        );
+        assert_eq!(kt.answer_request("window/showMessageRequest", &buttons(), Some("Gradle")), Some(json!({"title": "Use Gradle"})));
     }
 
     #[test]
@@ -510,31 +468,23 @@ mod tests {
 
     #[test]
     fn blocked_folders_are_explained() {
-        let amb = describe_import_problem(
-            "BLOCKED",
-            "file:///p/amb/",
-            "ambiguousBuildSystem",
-            &["gradle".to_string(), "maven".to_string()],
-            None,
-            None,
-        );
-        assert!(amb.contains("/p/amb/") && amb.contains("gradle, maven") && amb.contains("--build-tool"), "{amb}");
-        let none = describe_import_problem("BLOCKED", "file:///p/x/", "noBuildSystemFound", &[], None, None);
+        let blocked = |reason, candidates| ImportProblem::Blocked { reason, candidates }.describe("/p/x/");
+        let amb = blocked("ambiguousBuildSystem", vec!["gradle", "maven"]);
+        assert!(amb.contains("/p/x/") && amb.contains("gradle, maven") && amb.contains("--build-tool"), "{amb}");
+        let none = blocked("noBuildSystemFound", vec![]);
         assert!(none.contains("no supported build system"), "{none}");
         // Unknown reasons are shown as they are rather than hidden.
-        let other = describe_import_problem("BLOCKED", "file:///p/x/", "somethingNew", &[], None, None);
+        let other = blocked("somethingNew", vec![]);
         assert!(other.contains("somethingNew"), "{other}");
     }
 
     #[test]
     fn failed_imports_point_at_the_server_log() {
-        let f = describe_import_problem("FAILED", "file:///p/app/", "Gradle sync failed", &[], None, None);
+        let failed = |server_log| ImportProblem::Failed { message: "Gradle sync failed", cause: None, server_log }.describe("/p/app/");
+        let f = failed(None);
         assert!(f.contains("/p/app/") && f.contains("Gradle sync failed") && f.contains("server log"), "{f}");
-    }
-
-    #[test]
-    fn failed_imports_name_the_log_file_when_the_server_announced_one() {
-        let f = describe_import_problem("FAILED", "file:///p/app/", "Gradle sync failed", &[], Some("/tmp/x/server.log"), None);
+        // By name, when the server announced it.
+        let f = failed(Some("/tmp/x/server.log"));
         assert!(f.ends_with("server log: /tmp/x/server.log"), "{f}");
     }
 
@@ -558,7 +508,7 @@ mod tests {
         let mut facts = ServerFacts::default();
         kt.on_message(&log_message("Log file: /tmp/x/server.log"), &mut facts);
         kt.on_message(&state("FINISHED", "FAILED", "Gradle sync failed"), &mut facts);
-        assert!(facts.import.failures[0].ends_with("server log: /tmp/x/server.log"), "{:?}", facts.import.failures);
+        assert!(finished_problem(&facts).ends_with("server log: /tmp/x/server.log"), "{:?}", facts.import);
     }
 
     #[test]
@@ -679,7 +629,9 @@ mod tests {
             Some("Compose Preview failed for ':app' (variant 'release'): Unit tests are disabled for this variant")
         );
         // Only the last import counts: a cause from an earlier one is not reused.
-        let later = format!("{SYNC_LOG}2026-11-21 11:01:00,000 [  1000]   INFO - #i - Importing with Gradle\n2026-11-21 11:01:05,000 [  2000]   INFO - #i - Gradle sync failed\n");
+        let later = format!(
+            "{SYNC_LOG}2026-11-21 11:01:00,000 [  1000]   INFO - #i - Importing with Gradle\n2026-11-21 11:01:05,000 [  2000]   INFO - #i - Gradle sync failed\n"
+        );
         assert_eq!(failure_cause(&later), None);
         assert_eq!(failure_cause("nothing failed here\n"), None);
         // Lines without IntelliJ's prefix are taken as they are.
@@ -718,8 +670,9 @@ Caused by: com.android.builder.errors.EvalIssueException: SDK location not found
             Some("SDK location not found. Define a valid SDK location with an ANDROID_HOME environment variable.")
         );
         // Without `What went wrong`: the last `Caused by:` within the import, without its class.
-        let no_summary: String = GRADLE_LOG.lines().filter(|l| !l.contains("[IMPORT ERR]: ") || l.contains("Caused by") || l.contains("FSEvents")).map(|l| format!("{l}\n")).collect();
-        assert_eq!(failure_cause(&no_summary).as_deref(), Some("SDK location not found (from the exception)."));
+        let no_summary: Vec<&str> =
+            GRADLE_LOG.lines().filter(|l| !l.contains("[IMPORT ERR]: ") || l.contains("Caused by") || l.contains("FSEvents")).collect();
+        assert_eq!(failure_cause(&no_summary.join("\n")).as_deref(), Some("SDK location not found (from the exception)."));
         // A build script that does not compile: the compiler's error, which has the
         // file and line, rather than the first line of `What went wrong`.
         let script = "\
@@ -734,8 +687,8 @@ Unable to import a Gradle project
 ";
         assert_eq!(failure_cause(script).as_deref(), Some("e: file:///p/build.gradle.kts:3:25: Expecting an element"));
         // Only the warning: there is no cause to name.
-        let only_noise: String = GRADLE_LOG.lines().filter(|l| l.contains("FSEvents") || l.contains("sync failed")).map(|l| format!("{l}\n")).collect();
-        assert_eq!(failure_cause(&only_noise), None);
+        let only_noise: Vec<&str> = GRADLE_LOG.lines().filter(|l| l.contains("FSEvents") || l.contains("sync failed")).collect();
+        assert_eq!(failure_cause(&only_noise.join("\n")), None);
     }
 
     #[test]
@@ -749,7 +702,7 @@ Unable to import a Gradle project
         kt.on_message(&json!({"method": "window/logMessage", "params": {"message": format!("Log file: {}", log.display())}}), &mut facts);
         kt.on_message(&state("FINISHED", "FAILED", "Gradle sync failed"), &mut facts);
         let _ = std::fs::remove_dir_all(&dir);
-        let f = &facts.import.failures[0];
+        let f = finished_problem(&facts);
         assert!(f.contains("(cause, from the server log: Compose Preview failed for ':app'"), "{f}");
     }
 
@@ -757,7 +710,10 @@ Unable to import a Gradle project
     fn the_build_tool_question_is_noticed() {
         let mut kt = KotlinLsp::default();
         let mut facts = ServerFacts::default();
-        kt.on_message(&json!({"method": "window/showMessageRequest", "id": 3, "params": {"message": "Restart?", "actions": [{"title": "OK"}]}}), &mut facts);
+        kt.on_message(
+            &json!({"method": "window/showMessageRequest", "id": 3, "params": {"message": "Restart?", "actions": [{"title": "OK"}]}}),
+            &mut facts,
+        );
         assert!(!facts.build_tool_asked);
         kt.on_message(&json!({"method": "window/showMessageRequest", "id": 4, "params": buttons()}), &mut facts);
         assert!(facts.build_tool_asked);
@@ -772,7 +728,7 @@ Unable to import a Gradle project
         let notes = kt.diagnostics_notes(&[&k2, &k1, &other]);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("`BuildConfig` and `R` are generated"), "{}", notes[0]);
-        assert!(kt.diagnostics_notes(&[&other]).is_empty());
-        assert!(servers::generic().diagnostics_notes(&[&k2]).is_empty());
+        assert_eq!(kt.diagnostics_notes(&[&other]), [""; 0]);
+        assert_eq!(servers::generic().diagnostics_notes(&[&k2]), [""; 0]);
     }
 }
