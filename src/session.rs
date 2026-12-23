@@ -171,6 +171,9 @@ impl LspSession {
 
     pub fn initialize(&mut self, root: &str) -> Result<Value> {
         let resp = self.request("initialize", protocol::initialize_params(root, self.init_options.clone()))?;
+        if let Some(refusal) = protocol::initialize_refusal(&resp) {
+            return Err(refusal.into());
+        }
         self.notify("initialized", json!({}))?;
         Ok(resp)
     }

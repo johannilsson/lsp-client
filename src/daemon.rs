@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -539,6 +539,43 @@ pub struct DaemonOptions {
     pub profile: Option<String>,
 }
 
+/// Ask the server to initialize. If it does not, the error says how the server failed.
+fn initialize(core: &mut DaemonCore, child: &mut Child, params: Value) -> Result<Value> {
+    let resp = core.request("initialize", params).map_err(|e| {
+        // Without an answer the server has usually exited: say so, with how it ended
+        // (an exit code, or a signal such as SIGKILL from macOS refusing to run it).
+        match exit_within(child, Duration::from_secs(1)) {
+            Some(status) => format!("the language server exited ({status}) before it answered initialize").into(),
+            None => e,
+        }
+    })?;
+    // A server that refused `initialize` cannot answer anything: fail the start with
+    // its reason rather than serve a server that never initialized.
+    match protocol::initialize_refusal(&resp) {
+        Some(refusal) => Err(refusal.into()),
+        None => Ok(resp),
+    }
+}
+
+/// How `child` ended, if it does so before `max_wait` has passed.
+fn exit_within(child: &mut Child, max_wait: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        // A child we cannot ask about is treated as one that is still running.
+        let exited = child.try_wait().ok().flatten();
+        if exited.is_some() || Instant::now() >= deadline {
+            return exited;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stop the server, which may have exited already.
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run the daemon process.  This function blocks until the daemon shuts down
 /// (idle timeout, server crash, or explicit stop request).
 pub fn run_daemon(
@@ -609,7 +646,7 @@ pub fn run_daemon(
         eprintln!("[DAEMON] initialising {server_bin} for {canonical_root}");
     }
     let init_params = protocol::initialize_params(&canonical_root, options.initialization_options);
-    let init_resp = core.request("initialize", init_params)?;
+    let init_resp = initialize(&mut core, &mut child, init_params).inspect_err(|_| kill(&mut child))?;
 
     // Now the server has said what it is, choose its profile (see `servers`).
     let server_name = init_resp["result"]["serverInfo"]["name"].as_str();
@@ -733,8 +770,7 @@ pub fn run_daemon(
 
     // Give the server a moment to exit before we drop the pipes.
     std::thread::sleep(Duration::from_millis(500));
-    let _ = child.kill();
-    let _ = child.wait();
+    kill(&mut child);
 
     // The server's stderr is kept only if the server died: then its last words
     // are what `session log` should show.

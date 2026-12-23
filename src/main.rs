@@ -705,6 +705,8 @@ fn daemon_run(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u
     );
     if let Err(e) = ended {
         eprintln!("daemon error: {e}");
+        // For `session start`, which does not see this stderr without --verbose.
+        let _ = std::fs::write(session_file::startup_error_path(&effective.root), e.to_string());
         exit(1);
     }
 }
@@ -1092,6 +1094,9 @@ fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout:
     cmd.stdout(Stdio::null());
     cmd.stderr(if verbosity.is_verbose() { Stdio::inherit() } else { Stdio::null() });
 
+    // A reason left by an earlier daemon that failed is not this one's.
+    let startup_error = session_file::startup_error_path(&effective.root);
+    let _ = std::fs::remove_file(&startup_error);
     let mut child = cmd.spawn()?;
 
     // Poll for the session file to appear — this means the daemon has
@@ -1108,10 +1113,19 @@ fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout:
         // start) will never become ready: say so now rather than after `max_wait`,
         // which follows `--timeout` and can be minutes.
         if let Some(status) = child.try_wait()? {
-            let mut msg = format!(
-                "the daemon exited ({status}) before it was ready; the language server probably failed to start (check that '{server}' runs, or use '{} --verbose session start' to see its output)",
-                exe.display()
-            );
+            // The daemon's own reason, when it gave one: then there is no need to guess.
+            let reason = std::fs::read_to_string(&startup_error).unwrap_or_default();
+            let _ = std::fs::remove_file(&startup_error);
+            let mut msg = match reason.trim() {
+                "" => format!(
+                    "the daemon exited ({status}) before it was ready; the language server probably failed to start (check that '{server}' runs, or use '{} --verbose session start' to see its output)",
+                    exe.display()
+                ),
+                reason => format!(
+                    "the daemon could not start: {reason} (use '{} --verbose session start' to see the server's output)",
+                    exe.display()
+                ),
+            };
             // Without --verbose the daemon kept the server's stderr: show its end.
             let stderr = session_file::stderr_path(root);
             if let Ok(text) = text::tail_lines(&stderr, 20)

@@ -3,10 +3,11 @@
 use crate::protocol::{as_index, line_col, strings, uri_to_path};
 use crate::servers::ServerProfile;
 use crate::session::CallDirection;
-use crate::text::replace_links;
+use crate::text::{is_ident, replace_links};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 /// The result in an answer; `None` if there is none.
 fn result(resp: &Value) -> Option<&Value> {
@@ -375,15 +376,21 @@ pub fn format_code_actions(resp: &Value) -> String {
     joined(&lines).unwrap_or_else(|| "No code actions available.".into())
 }
 
-/// The edits of a rename in the file at `uri`, one per line.
-fn edit_lines(uri: Option<&str>, edits: &Value) -> Vec<String> {
-    let path = uri.map_or("?", uri_to_path);
-    entries(edits).iter().map(|e| format!("{path}:{}  →  {}", start_of(&e["range"]), e["newText"].as_str().unwrap_or(""))).collect()
+/// The edits of a rename, as `path:line:col  old → new` for each changed name.
+/// Servers may send minimal edits (kotlin-lsp 271 renames `result` to `total` by
+/// deleting `resul` and inserting `otal`), so the edits are applied to the file
+/// on disk and each changed span is widened to the whole identifier around it.
+pub fn format_rename(resp: &Value) -> String {
+    format_rename_with(resp, |path| std::fs::read_to_string(path).ok())
 }
 
-pub fn format_rename(resp: &Value) -> String {
+fn format_rename_with(resp: &Value, read: impl Fn(&str) -> Option<String>) -> String {
     let Some(result) = result(resp) else {
         return "No rename result.".into();
+    };
+    let edit_lines = |uri: Option<&str>, edits: &Value| {
+        let path = uri.map_or("?", uri_to_path);
+        rename_lines(path, read(path).as_deref(), entries(edits))
     };
     // documentChanges (preferred) or changes map
     let lines: Vec<String> = if let Some(changes) = result["documentChanges"].as_array() {
@@ -393,6 +400,92 @@ pub fn format_rename(resp: &Value) -> String {
         changes.flat_map(|(uri, edits)| edit_lines(Some(uri), edits)).collect()
     };
     joined(&lines).unwrap_or_else(|| "No changes.".into())
+}
+
+/// A text edit within one line of a file: 0-based line, and characters on it.
+struct LineEdit<'a> {
+    line: usize,
+    chars: Range<usize>,
+    new_text: &'a str,
+}
+
+impl<'a> LineEdit<'a> {
+    /// `None` for an edit that spans lines, or that does not fit the file, whose lines
+    /// are `src`.
+    fn new(edit: &'a Value, src: &[Vec<char>]) -> Option<Self> {
+        let (start, end) = (&edit["range"]["start"], &edit["range"]["end"]);
+        let line = as_index(&start["line"])?;
+        let chars = as_index(&start["character"])?..as_index(&end["character"])?;
+        let new_text = edit["newText"].as_str().unwrap_or("");
+        let is_one_line = as_index(&end["line"])? == line && !new_text.contains('\n');
+        let fits = chars.start <= chars.end && chars.end <= src.get(line)?.len();
+        (is_one_line && fits).then_some(LineEdit { line, chars, new_text })
+    }
+}
+
+/// A part of a line that edits change, widened to the identifiers around them.
+struct ChangedSpan {
+    line: usize,
+    chars: Range<usize>,
+    /// What replaces the part of the span before `applied`.
+    new: String,
+    applied: usize,
+}
+
+impl ChangedSpan {
+    /// The span around the character `at` of `line`, with nothing changed yet.
+    fn around(at: usize, line: usize, src: &[char]) -> Self {
+        let start = src[..at].iter().rposition(|c| !is_ident(*c)).map_or(0, |i| i + 1);
+        ChangedSpan { line, chars: start..start, new: String::new(), applied: start }
+    }
+
+    /// Apply the next edit on the line, which starts within the span or at its end.
+    fn apply(&mut self, edit: &LineEdit, src: &[char]) {
+        self.new.extend(&src[self.applied..edit.chars.start.max(self.applied)]);
+        self.new.push_str(edit.new_text);
+        self.applied = self.applied.max(edit.chars.end);
+        let after = &src[edit.chars.end..];
+        let end = edit.chars.end + after.iter().take_while(|c| is_ident(**c)).count();
+        self.chars.end = self.chars.end.max(end);
+    }
+}
+
+/// The output lines for one file's edits. An edit that spans lines, or one that
+/// does not fit the file (or no file), is shown as its range and new text.
+fn rename_lines(path: &str, text: Option<&str>, edits: &[Value]) -> Vec<String> {
+    let src: Vec<Vec<char>> = text.map_or_default(|t| t.lines().map(|l| l.chars().collect()).collect());
+    let mut on_one_line = Vec::new();
+    let mut out = Vec::new();
+    for edit in edits {
+        if let Some(edit) = LineEdit::new(edit, &src) {
+            on_one_line.push(edit);
+        } else {
+            let end = line_col(&edit["range"]["end"]).unwrap_or_else(|| "?:?".into());
+            let new_text = edit["newText"].as_str().unwrap_or("");
+            out.push(format!("{path}:{}-{end}  →  {new_text}", start_of(&edit["range"])));
+        }
+    }
+    on_one_line.sort_by_key(|e| [e.line, e.chars.start, e.chars.end]);
+
+    // Edits whose spans touch are one change.
+    let mut spans: Vec<ChangedSpan> = Vec::new();
+    for edit in &on_one_line {
+        let line = &src[edit.line];
+        match spans.last_mut() {
+            Some(span) if span.line == edit.line && edit.chars.start <= span.chars.end => span.apply(edit, line),
+            _ => {
+                let mut span = ChangedSpan::around(edit.chars.start, edit.line, line);
+                span.apply(edit, line);
+                spans.push(span);
+            }
+        }
+    }
+    out.extend(spans.into_iter().map(|ChangedSpan { line, chars, new, applied }| {
+        let old: String = src[line][chars.clone()].iter().collect();
+        let rest: String = src[line][applied..chars.end].iter().collect();
+        format!("{path}:{}:{}  {old} → {new}{rest}", line + 1, chars.start + 1)
+    }));
+    out
 }
 
 // Fallback legend, used only when the server's initialize response carries
@@ -558,6 +651,48 @@ mod tests {
     use super::*;
     use crate::servers;
     use serde_json::json;
+
+    fn edit(line: u64, start: u64, end: u64, new_text: &str) -> Value {
+        json!({"range": {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}}, "newText": new_text})
+    }
+
+    fn rename(edits: &[Value], src: &str) -> String {
+        let resp = json!({"result": {"documentChanges": [{"textDocument": {"uri": "file:///p/A.kt", "version": 1}, "edits": edits}]}});
+        format_rename_with(&resp, |path| (path == "/p/A.kt").then(|| src.to_owned()))
+    }
+
+    const RENAME_SRC: &str = "fun f() {\n    val result = 1\n    println(result + result)\n}\n";
+
+    #[test]
+    fn a_minimal_insert_is_shown_as_the_whole_new_name() {
+        // kotlin-lsp 271 renames `result` to `resultX` by inserting `X` after it.
+        let out = rename(&[edit(1, 14, 14, "X"), edit(2, 18, 18, "X"), edit(2, 27, 27, "X")], RENAME_SRC);
+        assert_eq!(out, "/p/A.kt:2:9  result → resultX\n/p/A.kt:3:13  result → resultX\n/p/A.kt:3:22  result → resultX");
+    }
+
+    #[test]
+    fn a_delete_and_an_insert_in_one_name_are_shown_as_one_change() {
+        // kotlin-lsp 271 renames `result` to `total` by deleting `resul`, keeping
+        // the `t` and inserting `otal` after it; here in reverse order, too.
+        let out = rename(&[edit(1, 8, 13, ""), edit(1, 14, 14, "otal")], RENAME_SRC);
+        assert_eq!(out, "/p/A.kt:2:9  result → total");
+        let out = rename(&[edit(2, 27, 27, "otal"), edit(2, 18, 18, "otal"), edit(2, 21, 26, ""), edit(2, 12, 17, "")], RENAME_SRC);
+        assert_eq!(out, "/p/A.kt:3:13  result → total\n/p/A.kt:3:22  result → total");
+    }
+
+    #[test]
+    fn a_whole_name_edit_and_the_changes_map_are_shown_the_same_way() {
+        let resp = json!({"result": {"changes": {"file:///p/A.kt": [edit(1, 8, 14, "total")]}}});
+        let out = format_rename_with(&resp, |_| Some(RENAME_SRC.to_owned()));
+        assert_eq!(out, "/p/A.kt:2:9  result → total");
+    }
+
+    #[test]
+    fn without_the_file_an_edit_is_shown_as_its_range() {
+        let resp = json!({"result": {"changes": {"file:///p/Gone.kt": [edit(1, 14, 14, "X")]}}});
+        assert_eq!(format_rename_with(&resp, |_| None), "/p/Gone.kt:2:15-2:15  →  X");
+        assert_eq!(format_rename_with(&json!({"result": null}), |_| None), "No rename result.");
+    }
 
     #[test]
     fn command_links_become_their_text_and_normal_links_stay() {

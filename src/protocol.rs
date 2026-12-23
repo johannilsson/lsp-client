@@ -38,6 +38,16 @@ pub fn error(resp: &Value) -> Option<&Value> {
     resp.get("error").filter(|e| !e.is_null())
 }
 
+/// Why the server refused `initialize`, if its answer is an error rather than a
+/// result: its message and code. A server that has not initialized cannot answer
+/// anything, so this ends the session instead of being shown as an empty answer.
+pub fn initialize_refusal(resp: &Value) -> Option<String> {
+    let err = error(resp)?;
+    let message = err["message"].as_str().unwrap_or("no message");
+    let code = err["code"].as_i64().map_or_default(|code| format!(" (error {code})"));
+    Some(format!("the language server refused to initialize: {message}{code}"))
+}
+
 /// The strings in a list that should hold only strings; none if it is no list.
 pub fn strings(list: &Value) -> impl Iterator<Item = &str> {
     list.as_array().into_iter().flatten().filter_map(Value::as_str)
@@ -138,5 +148,17 @@ mod tests {
         assert_eq!(initialize_params("/", None).get("initializationOptions"), None);
         let options = json!({"indexDir": "/tmp/idx"});
         assert_eq!(initialize_params("/", Some(options.clone()))["initializationOptions"], options);
+    }
+
+    #[test]
+    fn an_error_answer_to_initialize_is_a_refusal_with_its_reason() {
+        let refused = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32803, "message": "Ought to always succeed"}});
+        assert_eq!(
+            initialize_refusal(&refused).as_deref(),
+            Some("the language server refused to initialize: Ought to always succeed (error -32803)")
+        );
+        assert_eq!(initialize_refusal(&json!({"error": {}})).as_deref(), Some("the language server refused to initialize: no message"));
+        assert_eq!(initialize_refusal(&json!({"id": 1, "result": {"capabilities": {}}})), None);
+        assert_eq!(initialize_refusal(&json!({"id": 1, "result": {}, "error": null})), None);
     }
 }
