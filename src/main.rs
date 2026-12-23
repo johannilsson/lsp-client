@@ -748,7 +748,7 @@ fn kill_process(pid: u32) {
 fn wait_while(max_wait: Duration, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + max_wait;
     while condition() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
