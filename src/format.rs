@@ -1,22 +1,67 @@
+//! Answers from a language server as text for people (and for `query context`).
+
+use crate::protocol::{as_index, line_col, strings, uri_to_path};
+use crate::servers::ServerProfile;
+use crate::session::CallDirection;
+use crate::text::replace_links;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use crate::servers::ServerProfile;
 
-fn uri_to_path(uri: &str) -> &str {
-    uri.strip_prefix("file://").unwrap_or(uri)
+/// The result in an answer; `None` if there is none.
+fn result(resp: &Value) -> Option<&Value> {
+    resp.get("result").filter(|v| !v.is_null())
 }
 
-/// A number the server sent, as an index into something it also sent.
-pub fn as_index(value: &Value) -> Option<usize> {
-    value.as_u64().and_then(|n| usize::try_from(n).ok())
+/// The entries of a list; none if it is no list.
+fn entries(list: &Value) -> &[Value] {
+    list.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// One line for each of `lines`, or `None` if there are none.
+fn joined(lines: &[String]) -> Option<String> {
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The string at `key`, wrapped in what sets it off from the text before it; nothing
+/// if there is none, or it is empty.
+fn suffix(item: &Value, key: &str, before: &str, after: &str) -> String {
+    item[key].as_str().filter(|s| !s.is_empty()).map_or_default(|s| format!("{before}{s}{after}"))
+}
+
+/// The `detail` a server gives a symbol or a completion.
+fn detail(item: &Value) -> String {
+    suffix(item, "detail", " — ", "")
+}
+
+/// ` (a, b)`, or nothing if there is nothing to list.
+fn in_parentheses<S: AsRef<str>>(parts: &[S]) -> String {
+    if parts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    format!(" ({})", parts.join(", "))
+}
+
+/// Where a `Range` starts, as `line:col`.
+fn start_of(range: &Value) -> String {
+    line_col(&range["start"]).unwrap_or_else(|| "?:?".into())
+}
+
+/// `path:line:col`, or only the path of a location without a range, which a symbol
+/// from `workspace/symbol` may have.
 fn format_location(loc: &Value) -> String {
     let path = loc["uri"].as_str().map_or("?", uri_to_path);
-    let line = loc["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
-    let col = loc["range"]["start"]["character"].as_u64().unwrap_or(0) + 1;
-    format!("{path}:{line}:{col}")
+    match line_col(&loc["range"]["start"]) {
+        Some(start) => format!("{path}:{start}"),
+        None => path.to_owned(),
+    }
+}
+
+/// The locations as text, each once.
+fn unique_locations(locations: &[Value]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    locations.iter().map(format_location).filter(|l| seen.insert(l.clone())).collect()
 }
 
 fn symbol_kind(kind: u64) -> &'static str {
@@ -30,221 +75,137 @@ fn symbol_kind(kind: u64) -> &'static str {
     }
 }
 
+/// What the server says about `key`, if it can do it: `true`, or its options.
+fn provider<'a>(caps: &'a Value, key: &str) -> Option<&'a Value> {
+    caps.get(key).filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
+}
+
+/// `trigger: "., ("`, for a provider that starts by itself after some characters.
+fn triggers(provider: &Value) -> Option<String> {
+    let triggers: Vec<&str> = strings(&provider["triggerCharacters"]).collect();
+    (!triggers.is_empty()).then(|| format!("trigger: \"{}\"", triggers.join(", ")))
+}
+
+/// The names of the options that are on in `provider`; each is an option's key and
+/// the name to show for it.
+fn enabled<'a>(options: &Value, names: &[(&str, &'a str)]) -> Vec<&'a str> {
+    names.iter().filter(|(key, _)| provider(options, key).is_some()).map(|&(_, name)| name).collect()
+}
+
 pub fn format_capabilities(caps: &Value) -> String {
     let mut lines = Vec::new();
+    let mut row = |label: &str, value: &str| lines.push(format!("{label:<23}: {value}"));
 
-    // Text sync
     if let Some(sync) = caps.get("textDocumentSync") {
-        let kind = match sync.as_u64().or_else(|| sync.get("change").and_then(Value::as_u64)) {
+        let kind = match sync.as_u64().or_else(|| sync["change"].as_u64()) {
             Some(0) => "none",
             Some(1) => "full",
             Some(2) => "incremental",
             _ => "unknown",
         };
-        lines.push(format!("textDocumentSync       : {kind}"));
+        row("textDocumentSync", kind);
     }
-
-    let bool_cap = |key: &str| caps.get(key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-
-    if bool_cap("hoverProvider") {
-        lines.push("hover                  : yes".into());
-    }
-    if let Some(c) = caps.get("completionProvider").filter(|v| !v.is_null()) {
-        let triggers = c.get("triggerCharacters").and_then(|v| v.as_array())
-            .map_or_default(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "));
-        let resolve = c.get("resolveProvider").and_then(Value::as_bool).unwrap_or(false);
-        let mut detail = Vec::new();
-        if !triggers.is_empty() { detail.push(format!("trigger: \"{triggers}\"")); }
-        if resolve { detail.push("resolve".into()); }
-        let detail_str = if detail.is_empty() { String::new() } else { format!(" ({})", detail.join(", ")) };
-        lines.push(format!("completion             : yes{detail_str}"));
-    }
-    if let Some(c) = caps.get("signatureHelpProvider").filter(|v| !v.is_null()) {
-        let triggers = c.get("triggerCharacters").and_then(|v| v.as_array())
-            .map_or_default(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "));
-        let detail_str = if triggers.is_empty() { String::new() } else { format!(" (trigger: \"{triggers}\")")};
-        lines.push(format!("signatureHelp          : yes{detail_str}"));
-    }
-    if bool_cap("definitionProvider") {
-        lines.push("definition             : yes".into());
-    }
-    for (key, label) in [
-        ("implementationProvider", "implementation         : yes"),
-        ("typeDefinitionProvider", "typeDefinition         : yes"),
-        ("callHierarchyProvider", "callHierarchy          : yes"),
-        ("typeHierarchyProvider", "typeHierarchy          : yes"),
+    for (label, key) in [
+        ("hover", "hoverProvider"),
+        ("completion", "completionProvider"),
+        ("signatureHelp", "signatureHelpProvider"),
+        ("definition", "definitionProvider"),
+        ("implementation", "implementationProvider"),
+        ("typeDefinition", "typeDefinitionProvider"),
+        ("callHierarchy", "callHierarchyProvider"),
+        ("typeHierarchy", "typeHierarchyProvider"),
+        ("references", "referencesProvider"),
+        ("documentSymbol", "documentSymbolProvider"),
+        ("workspaceSymbol", "workspaceSymbolProvider"),
+        ("codeAction", "codeActionProvider"),
+        ("formatting", "documentFormattingProvider"),
+        ("rename", "renameProvider"),
+        ("semanticTokens", "semanticTokensProvider"),
+        ("inlayHints", "inlayHintProvider"),
+        ("diagnostics", "diagnosticProvider"),
+        ("executeCommand", "executeCommandProvider"),
     ] {
-        if bool_cap(key) {
-            lines.push(label.into());
-        }
-    }
-    if bool_cap("referencesProvider") {
-        lines.push("references             : yes".into());
-    }
-    if bool_cap("documentSymbolProvider") {
-        lines.push("documentSymbol         : yes".into());
-    }
-    if bool_cap("workspaceSymbolProvider") {
-        lines.push("workspaceSymbol        : yes".into());
-    }
-    if let Some(c) = caps.get("codeActionProvider").filter(|v| !v.is_null()) {
-        let kinds = c.get("codeActionKinds").and_then(|v| v.as_array())
-            .map_or_default(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "));
-        let detail_str = if kinds.is_empty() { String::new() } else { format!(" ({kinds})") };
-        lines.push(format!("codeAction             : yes{detail_str}"));
-    }
-    if bool_cap("documentFormattingProvider") {
-        lines.push("formatting             : yes".into());
-    }
-    if bool_cap("renameProvider") {
-        lines.push("rename                 : yes".into());
-    }
-    if let Some(c) = caps.get("semanticTokensProvider").filter(|v| !v.is_null()) {
-        let full = c.get("full").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-        let range = c.get("range").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-        let mut modes = Vec::new();
-        if full { modes.push("full"); }
-        if range { modes.push("range"); }
-        let modes_str = if modes.is_empty() { String::new() } else { format!(" ({})", modes.join(", ")) };
-        lines.push(format!("semanticTokens         : yes{modes_str}"));
-    }
-    if bool_cap("inlayHintProvider") {
-        lines.push("inlayHints             : yes".into());
-    }
-    if let Some(c) = caps.get("diagnosticProvider").filter(|v| !v.is_null()) {
-        let inter = c.get("interFileDependencies").and_then(Value::as_bool).unwrap_or(false);
-        let workspace = c.get("workspaceDiagnostics").and_then(Value::as_bool).unwrap_or(false);
-        let mut detail = Vec::new();
-        if inter { detail.push("inter-file"); }
-        if workspace { detail.push("workspace"); }
-        let detail_str = if detail.is_empty() { String::new() } else { format!(" ({})", detail.join(", ")) };
-        lines.push(format!("diagnostics            : yes{detail_str}"));
-    }
-    if let Some(c) = caps.get("executeCommandProvider").filter(|v| !v.is_null()) {
-        let cmds = c.get("commands").and_then(|v| v.as_array())
-            .map_or_default(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "));
-        lines.push(format!("executeCommand         : {cmds}"));
-    }
-
-    if lines.is_empty() { "No capabilities reported.".into() } else { lines.join("\n") }
-}
-
-/// Turn markdown links whose target is an editor `command:` URI into their text:
-/// they run a command in an editor, and no command line caller can follow them.
-fn strip_command_links(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    let mut rest = md;
-    while let Some(i) = rest.find("](command:") {
-        let (Some(open), Some(close)) = (rest[..i].rfind('['), rest[i..].find(')').map(|j| i + j)) else {
-            break;
+        let Some(options) = provider(caps, key) else { continue };
+        let details = match key {
+            "completionProvider" => {
+                let resolve = enabled(options, &[("resolveProvider", "resolve")]);
+                in_parentheses(&triggers(options).into_iter().chain(resolve.into_iter().map(str::to_owned)).collect::<Vec<_>>())
+            }
+            "signatureHelpProvider" => in_parentheses(triggers(options).as_slice()),
+            "codeActionProvider" => in_parentheses(&strings(&options["codeActionKinds"]).collect::<Vec<_>>()),
+            "semanticTokensProvider" => in_parentheses(&enabled(options, &[("full", "full"), ("range", "range")])),
+            "diagnosticProvider" => in_parentheses(&enabled(
+                options,
+                &[("interFileDependencies", "inter-file"), ("workspaceDiagnostics", "workspace")],
+            )),
+            "executeCommandProvider" => {
+                row(label, &strings(&options["commands"]).collect::<Vec<_>>().join(", "));
+                continue;
+            }
+            _ => String::new(),
         };
-        out.push_str(&rest[..open]);
-        out.push_str(&rest[open + 1..i]);
-        rest = &rest[close + 1..];
+        row(label, &format!("yes{details}"));
     }
-    out.push_str(rest);
-    out
+
+    joined(&lines).unwrap_or_else(|| "No capabilities reported.".into())
 }
 
-/// Hover text. The profile may tidy it first; whatever editor `command:` links are
-/// left become plain text.
-pub fn format_hover(resp: &Value, profile: &dyn ServerProfile) -> String {
-    strip_command_links(&profile.rewrite_hover(format_hover_raw(resp)))
-}
-
-fn format_hover_raw(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No hover information found.".into();
-    };
-    let contents = &result["contents"];
-    if let Some(value) = contents.get("value").and_then(|v| v.as_str()) {
-        return value.to_owned();
-    }
-    if let Some(arr) = contents.as_array() {
-        return arr
-            .iter()
-            .map(|c| c.get("value").and_then(|v| v.as_str()).unwrap_or_else(|| c.as_str().unwrap_or("?")))
-            .collect::<Vec<_>>()
-            .join("\n---\n");
-    }
-    contents.as_str().unwrap_or("No hover information found.").to_owned()
-}
-
-pub fn format_definition(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No definition found.".into();
-    };
-    if result.is_object() {
-        return format_location(result);
-    }
-    if let Some(arr) = result.as_array() {
-        if arr.is_empty() {
-            return "No definition found.".into();
+/// Hover text. The profile may tidy it first; then links to an editor `command:` become
+/// their text: they run a command in an editor, and no command line caller can follow them.
+fn hover_text(resp: &Value, profile: &dyn ServerProfile) -> Option<String> {
+    let contents = &result(resp)?["contents"];
+    // A `MarkupContent` or `MarkedString`: text, alone or as the `value` of an object.
+    let text = |c: &Value| c.as_str().or_else(|| c["value"].as_str()).map(str::to_owned);
+    let markdown = match contents.as_array() {
+        Some(parts) => {
+            let parts: Vec<String> = parts.iter().map(|c| text(c).unwrap_or_else(|| "?".into())).collect();
+            parts.join("\n---\n")
         }
-        return arr.iter().map(format_location).collect::<Vec<_>>().join("\n");
-    }
-    "No definition found.".into()
+        None => text(contents)?,
+    };
+    Some(replace_links(&profile.rewrite_hover(markdown), "command:", |text, _| Some(text.to_owned())))
 }
 
-fn dedup_locations(locs: &[Value]) -> Vec<&Value> {
-    let mut seen = HashSet::new();
-    locs.iter()
-        .filter(|loc| {
-            let key = (
-                loc["uri"].as_str().unwrap_or("").to_string(),
-                loc["range"]["start"]["line"].as_u64().unwrap_or(0),
-                loc["range"]["start"]["character"].as_u64().unwrap_or(0),
-            );
-            seen.insert(key)
+pub fn format_hover(resp: &Value, profile: &dyn ServerProfile) -> String {
+    hover_text(resp, profile).unwrap_or_else(|| "No hover information found.".into())
+}
+
+/// A `Location | Location[] | LocationLink[]` result as text.
+fn locations_text(resp: &Value) -> Option<String> {
+    let result = result(resp)?;
+    let items = if result.is_object() { std::slice::from_ref(result) } else { entries(result) };
+    // LocationLink → Location (targetUri + targetSelectionRange).
+    let locations: Vec<Value> = items
+        .iter()
+        .map(|l| match l.get("targetUri") {
+            Some(uri) => json!({"uri": uri, "range": l["targetSelectionRange"]}),
+            None => l.clone(),
         })
-        .collect()
+        .collect();
+    joined(&unique_locations(&locations))
 }
 
 /// Format a `Location | Location[] | LocationLink[]` result.
 pub fn format_locations(resp: &Value, empty: &str) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return empty.into();
-    };
-    let items: Vec<Value> = match result.as_array() {
-        Some(a) => a.clone(),
-        None => vec![result.clone()],
-    };
-    // LocationLink → Location (targetUri + targetSelectionRange).
-    let locs: Vec<Value> = items
-        .into_iter()
-        .map(|l| match l.get("targetUri") {
-            Some(uri) => json!({"uri": uri, "range": l["targetSelectionRange"]}),
-            None => l,
-        })
-        .collect();
-    let unique = dedup_locations(&locs);
-    if unique.is_empty() {
-        return empty.into();
-    }
-    unique.into_iter().map(format_location).collect::<Vec<_>>().join("\n")
+    locations_text(resp).unwrap_or_else(|| empty.into())
 }
 
 fn format_call_item(item: &Value) -> String {
     let kind = symbol_kind(item["kind"].as_u64().unwrap_or(0));
     let name = item["name"].as_str().unwrap_or("?");
-    let detail = item["detail"].as_str().filter(|d| !d.is_empty()).map_or_default(|d| format!(" — {d}"));
     let loc = format_location(&json!({"uri": item["uri"], "range": item["selectionRange"]}));
-    format!("{kind} {name}{detail}  →  {loc}")
+    format!("{kind} {name}{}  →  {loc}", detail(item))
 }
 
 /// Format the result of `LspSession::calls`.
-pub fn format_calls(resp: &Value, dir: crate::session::CallDirection) -> String {
-    use crate::session::CallDirection;
+pub fn format_calls(resp: &Value, dir: CallDirection) -> String {
     if let Some(msg) = resp["error"]["message"].as_str() {
         return format!("Error: {msg}");
     }
-    let Some(roots) = resp["result"].as_array().filter(|a| !a.is_empty()) else {
-        return "No function at this position.".into();
-    };
     let mut lines = Vec::new();
-    for root in roots {
+    for root in entries(&resp["result"]) {
         lines.push(format_call_item(&root["item"]));
-        let calls = root["calls"].as_array().cloned().unwrap_or_default();
+        let calls = entries(&root["calls"]);
         if calls.is_empty() {
             lines.push(match dir {
                 CallDirection::Incoming => "  (no callers found)".into(),
@@ -256,226 +217,162 @@ pub fn format_calls(resp: &Value, dir: crate::session::CallDirection) -> String 
                 CallDirection::Incoming => ("←", &call["from"]),
                 CallDirection::Outgoing => ("→", &call["to"]),
             };
-            let n = call["fromRanges"].as_array().map_or(0, Vec::len);
+            let n = entries(&call["fromRanges"]).len();
             let times = if n > 1 { format!(" ({n} call sites)") } else { String::new() };
             lines.push(format!("  {arrow} {}{times}", format_call_item(other)));
         }
     }
-    lines.join("\n")
+    joined(&lines).unwrap_or_else(|| "No function at this position.".into())
 }
 
 pub fn format_references(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No references found.".into();
-    };
-    let Some(arr) = result.as_array() else {
-        return "No references found.".into();
-    };
-    if arr.is_empty() {
-        return "No references found.".into();
-    }
-    dedup_locations(arr).into_iter().map(format_location).collect::<Vec<_>>().join("\n")
+    joined(&unique_locations(entries(&resp["result"]))).unwrap_or_else(|| "No references found.".into())
 }
 
 pub fn format_symbols(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No symbols found.".into();
-    };
-    let Some(arr) = result.as_array() else {
-        return "No symbols found.".into();
-    };
     let mut lines = Vec::new();
-    walk_symbols(arr, 0, &mut lines);
-    if lines.is_empty() { "No symbols found.".into() } else { lines.join("\n") }
+    walk_symbols(entries(&resp["result"]), 0, &mut lines);
+    joined(&lines).unwrap_or_else(|| "No symbols found.".into())
 }
 
 fn walk_symbols(symbols: &[Value], indent: usize, lines: &mut Vec<String>) {
     for s in symbols {
         let kind = symbol_kind(s["kind"].as_u64().unwrap_or(0));
         let name = s["name"].as_str().unwrap_or("?");
-        let detail = s.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-        let line_num = s["range"]["start"]["line"]
-            .as_u64()
-            .or_else(|| s["location"]["range"]["start"]["line"].as_u64())
-            .map_or(0, |n| n + 1);
-        let prefix = "  ".repeat(indent);
-        let detail_str = if detail.is_empty() { String::new() } else { format!(" — {detail}") };
-        lines.push(format!("{prefix}{kind} {name}{detail_str} (line {line_num})"));
-        if let Some(children) = s.get("children").and_then(|c| c.as_array()) {
-            walk_symbols(children, indent + 1, lines);
-        }
+        // A `DocumentSymbol` has a range; a `SymbolInformation` has a location.
+        let range = s.get("range").unwrap_or(&s["location"]["range"]);
+        let line = range["start"]["line"].as_u64().map_or_else(|| "?".into(), |n| (n + 1).to_string());
+        lines.push(format!("{}{kind} {name}{} (line {line})", "  ".repeat(indent), detail(s)));
+        walk_symbols(entries(&s["children"]), indent + 1, lines);
     }
 }
 
 /// Workspace symbols, each declaration once, and only those the profile wants shown.
 pub fn format_workspace_symbols(resp: &Value, profile: &dyn ServerProfile) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No symbols found.".into();
-    };
-    let Some(arr) = result.as_array() else {
-        return "No symbols found.".into();
-    };
-    if arr.is_empty() {
-        return "No symbols found.".into();
-    }
     // A server can list the same declaration more than once, e.g. once per source set
     // that contains it. Show each (name, kind, location) once.
-    let mut seen = std::collections::HashSet::new();
-    arr.iter()
+    let mut seen = HashSet::new();
+    let lines: Vec<String> = entries(&resp["result"])
+        .iter()
         .filter(|s| profile.keep_workspace_symbol(s))
-        .filter(|s| seen.insert((s["name"].to_string(), s["kind"].to_string(), s["location"].to_string())))
+        .filter(|s| seen.insert([&s["name"], &s["kind"], &s["location"]].map(Value::to_string)))
         .map(|s| {
             let kind = symbol_kind(s["kind"].as_u64().unwrap_or(0));
             let name = s["name"].as_str().unwrap_or("?");
-            let container = s.get("containerName").and_then(|v| v.as_str()).unwrap_or("");
-            let loc_str = if s.get("location").is_some() { format_location(&s["location"]) } else { "?".into() };
-            let container_str = if container.is_empty() { String::new() } else { format!(" in {container}") };
-            format!("{kind} {name}{container_str}  →  {loc_str}")
+            let container = suffix(s, "containerName", " in ", "");
+            format!("{kind} {name}{container}  →  {}", format_location(&s["location"]))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    joined(&lines).unwrap_or_else(|| "No symbols found.".into())
 }
 
-/// Diagnostics as text.
-///
 /// The diagnostics in a `textDocument/diagnostic` (or published) answer.
 pub fn diagnostic_items(resp: &Value) -> Vec<&Value> {
     let result = &resp["result"];
-    let items = result.as_array().or_else(|| result.get("items").and_then(|v| v.as_array()));
-    items.map_or_default(|a| a.iter().collect())
+    let items = if result.is_array() { result } else { &result["items"] };
+    entries(items).iter().collect()
 }
 
-/// `source` is the text of the file, for profiles that need it to decide what to
-/// show. The profile may leave diagnostics out (kotlin-lsp: `FunctionName` warnings
-/// on `@Composable` functions, which Compose names in `UpperCase` on purpose);
-/// `show_all` shows everything the server reported.
-pub fn format_diagnostics(resp: &Value, source: Option<&str>, show_all: bool, profile: &dyn ServerProfile) -> String {
-    let items: Vec<&Value> =
-        diagnostic_items(resp).into_iter().filter(|d| show_all || profile.keep_diagnostic(d, source)).collect();
-    if items.is_empty() {
-        return "No diagnostics.".into();
-    }
-    items
-        .iter()
-        .map(|d| {
-            let sev = match d["severity"].as_u64().unwrap_or(3) {
-                1 => "ERROR", 2 => "WARN", 4 => "HINT", _ => "INFO",
-            };
-            let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
-            let col = d["range"]["start"]["character"].as_u64().unwrap_or(0) + 1;
-            let msg = d["message"].as_str().unwrap_or("");
-            format!("[{sev}] line {line}:{col} — {msg}")
+/// Which of a file's diagnostics to show.
+pub enum Shown<'a> {
+    /// Everything the server reported.
+    All,
+    /// Those the profile keeps (kotlin-lsp's leaves out `FunctionName` warnings on
+    /// `@Composable` functions, which Compose names in `UpperCase` on purpose).
+    /// `source` is the text of the file, if it could be read, to help it decide.
+    ByProfile { profile: &'a dyn ServerProfile, source: Option<&'a str> },
+}
+
+fn diagnostics_text(resp: &Value, shown: &Shown) -> Option<String> {
+    let lines: Vec<String> = diagnostic_items(resp)
+        .into_iter()
+        .filter(|d| match shown {
+            Shown::All => true,
+            Shown::ByProfile { profile, source } => profile.keep_diagnostic(d, *source),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|d| {
+            let sev = match d["severity"].as_u64() {
+                Some(1) => "ERROR", Some(2) => "WARN", Some(4) => "HINT", _ => "INFO",
+            };
+            let msg = d["message"].as_str().unwrap_or("");
+            format!("[{sev}] line {} — {msg}", start_of(&d["range"]))
+        })
+        .collect();
+    joined(&lines)
+}
+
+pub fn format_diagnostics(resp: &Value, shown: &Shown) -> String {
+    diagnostics_text(resp, shown).unwrap_or_else(|| "No diagnostics.".into())
+}
+
+/// The label of a signature's parameter, which may be given as where it is in the label
+/// of the signature. Empty if there is none.
+fn parameter_label<'a>(param: &'a Value, signature: &'a str) -> &'a str {
+    match &param["label"] {
+        Value::String(label) => label,
+        Value::Array(offsets) => match offsets.iter().map(as_index).collect::<Vec<_>>()[..] {
+            [Some(start), Some(end)] => signature.get(start..end).unwrap_or("?"),
+            _ => "?",
+        },
+        _ => "",
+    }
 }
 
 pub fn format_signature_help(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No signature help found.".into();
-    };
-    let Some(sigs) = result.get("signatures").and_then(|v| v.as_array()) else {
-        return "No signature help found.".into();
-    };
-    if sigs.is_empty() {
-        return "No signature help found.".into();
-    }
-    let active_sig = result.get("activeSignature").and_then(as_index).unwrap_or(0);
-    let active_param = result.get("activeParameter").and_then(as_index);
-
-    sigs.iter().enumerate().map(|(i, sig)| {
+    let result = &resp["result"];
+    let active_sig = as_index(&result["activeSignature"]).unwrap_or(0);
+    let mut lines = Vec::new();
+    for (i, sig) in entries(&result["signatures"]).iter().enumerate() {
         let label = sig["label"].as_str().unwrap_or("?");
         let marker = if i == active_sig { "▶ " } else { "  " };
-        let mut out = format!("{marker}{label}");
-        if i == active_sig
-            && let Some(params) = sig.get("parameters").and_then(|v| v.as_array()) {
-                let idx = active_param
-                    .or_else(|| sig.get("activeParameter").and_then(as_index))
-                    .unwrap_or(0);
-                if let Some(param) = params.get(idx) {
-                    let plabel = match &param["label"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(a) => {
-                            // [startChar, endChar] offsets into the signature label
-                            let s = a.first().and_then(as_index).unwrap_or(0);
-                            let e = a.get(1).and_then(as_index).unwrap_or(0);
-                            label.get(s..e).unwrap_or("?").to_owned()
-                        }
-                        _ => String::new(),
-                    };
-                    if !plabel.is_empty() {
-                        out.push_str("\n  active param: ");
-                        out.push_str(&plabel);
-                    }
-                }
-            }
-        if let Some(doc) = sig.get("documentation") {
-            let text = doc.get("value").and_then(|v| v.as_str())
-                .or_else(|| doc.as_str())
-                .unwrap_or("");
-            if !text.is_empty() {
-                out.push_str("\n  ");
-                out.push_str(text);
+        lines.push(format!("{marker}{label}"));
+        if i == active_sig {
+            let active = as_index(&result["activeParameter"]).or_else(|| as_index(&sig["activeParameter"])).unwrap_or(0);
+            let param = entries(&sig["parameters"]).get(active).map_or("", |p| parameter_label(p, label));
+            if !param.is_empty() {
+                lines.push(format!("  active param: {param}"));
             }
         }
-        out
-    }).collect::<Vec<_>>().join("\n")
+        let doc = &sig["documentation"];
+        if let Some(text) = doc["value"].as_str().or_else(|| doc.as_str()).filter(|t| !t.is_empty()) {
+            lines.push(format!("  {text}"));
+        }
+    }
+    joined(&lines).unwrap_or_else(|| "No signature help found.".into())
 }
 
 pub fn format_code_actions(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No code actions available.".into();
-    };
-    let Some(actions) = result.as_array() else {
-        return "No code actions available.".into();
-    };
-    if actions.is_empty() {
-        return "No code actions available.".into();
-    }
-    actions.iter().map(|a| {
-        let title = a.get("title").and_then(|v| v.as_str())
-            .or_else(|| a.get("command").and_then(|c| c.get("title")).and_then(|v| v.as_str()))
-            .unwrap_or("?");
-        let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let kind_str = if kind.is_empty() { String::new() } else { format!(" [{kind}]") };
-        format!("{title}{kind_str}")
-    }).collect::<Vec<_>>().join("\n")
+    let lines: Vec<String> = entries(&resp["result"])
+        .iter()
+        .map(|a| {
+            let title = a["title"].as_str().or_else(|| a["command"]["title"].as_str()).unwrap_or("?");
+            format!("{title}{}", suffix(a, "kind", " [", "]"))
+        })
+        .collect();
+    joined(&lines).unwrap_or_else(|| "No code actions available.".into())
+}
+
+/// The edits of a rename in the file at `uri`, one per line.
+fn edit_lines(uri: Option<&str>, edits: &Value) -> Vec<String> {
+    let path = uri.map_or("?", uri_to_path);
+    entries(edits)
+        .iter()
+        .map(|e| format!("{path}:{}  →  {}", start_of(&e["range"]), e["newText"].as_str().unwrap_or("")))
+        .collect()
 }
 
 pub fn format_rename(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
+    let Some(result) = result(resp) else {
         return "No rename result.".into();
     };
-    let mut lines = Vec::new();
-
     // documentChanges (preferred) or changes map
-    if let Some(doc_changes) = result.get("documentChanges").and_then(|v| v.as_array()) {
-        for change in doc_changes {
-            let path = change["textDocument"]["uri"].as_str().map_or("?", uri_to_path);
-            if let Some(edits) = change.get("edits").and_then(|v| v.as_array()) {
-                for edit in edits {
-                    let line = edit["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
-                    let col = edit["range"]["start"]["character"].as_u64().unwrap_or(0) + 1;
-                    let new_text = edit["newText"].as_str().unwrap_or("");
-                    lines.push(format!("{path}:{line}:{col}  →  {new_text}"));
-                }
-            }
-        }
-    } else if let Some(changes) = result.get("changes").and_then(|v| v.as_object()) {
-        for (uri, edits) in changes {
-            let path = uri_to_path(uri);
-            if let Some(edits) = edits.as_array() {
-                for edit in edits {
-                    let line = edit["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
-                    let col = edit["range"]["start"]["character"].as_u64().unwrap_or(0) + 1;
-                    let new_text = edit["newText"].as_str().unwrap_or("");
-                    lines.push(format!("{path}:{line}:{col}  →  {new_text}"));
-                }
-            }
-        }
-    }
-
-    if lines.is_empty() { "No changes.".into() } else { lines.join("\n") }
+    let lines: Vec<String> = if let Some(changes) = result["documentChanges"].as_array() {
+        changes.iter().flat_map(|c| edit_lines(c["textDocument"]["uri"].as_str(), &c["edits"])).collect()
+    } else {
+        let changes = result["changes"].as_object().into_iter().flatten();
+        changes.flat_map(|(uri, edits)| edit_lines(Some(uri), edits)).collect()
+    };
+    joined(&lines).unwrap_or_else(|| "No changes.".into())
 }
 
 // Fallback legend, used only when the server's initialize response carries
@@ -494,7 +391,7 @@ const TOKEN_MODIFIERS: &[&str] = &[
 
 pub fn format_semantic_tokens(resp: &Value, caps: &Value) -> String {
     let legend = &caps["semanticTokensProvider"]["legend"];
-    let from_legend = |key: &str, fallback: &[&str]| -> Vec<String> {
+    let from_legend = |key: &str, fallback: &[&'static str]| -> Vec<String> {
         match legend[key].as_array() {
             Some(a) => a.iter().map(|v| v.as_str().unwrap_or("unknown").to_string()).collect(),
             None => fallback.iter().map(ToString::to_string).collect(),
@@ -503,191 +400,104 @@ pub fn format_semantic_tokens(resp: &Value, caps: &Value) -> String {
     let token_types = from_legend("tokenTypes", TOKEN_TYPES);
     let token_modifiers = from_legend("tokenModifiers", TOKEN_MODIFIERS);
 
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No semantic tokens.".into();
-    };
-    let Some(data) = result.get("data").and_then(|v| v.as_array()) else {
-        return "No semantic tokens.".into();
-    };
-    if data.is_empty() {
-        return "No semantic tokens.".into();
-    }
-
-    let nums: Vec<u64> = data.iter().filter_map(Value::as_u64).collect();
-    if !nums.len().is_multiple_of(5) {
+    let nums: Vec<u64> = entries(&resp["result"]["data"]).iter().filter_map(Value::as_u64).collect();
+    let (tokens, leftover) = nums.as_chunks::<5>();
+    if !leftover.is_empty() {
         return format!("Unexpected token data length: {}", nums.len());
     }
 
     let mut lines = Vec::new();
-    let (mut cur_line, mut cur_start) = (0u64, 0u64);
-
-    for chunk in nums.chunks(5) {
-        let (delta_line, delta_start, length, token_type, token_mods) =
-            (chunk[0], chunk[1], chunk[2], usize::try_from(chunk[3]), chunk[4]);
-
-        cur_line += delta_line;
-        cur_start = if delta_line > 0 { delta_start } else { cur_start + delta_start };
-
-        let type_name = token_type.ok().and_then(|t| token_types.get(t)).map_or("unknown", String::as_str);
-        let mods: Vec<&str> = (0..token_modifiers.len().min(64))
-            .filter(|&i| token_mods & (1 << i) != 0)
-            .map(|i| token_modifiers[i].as_str())
-            .collect();
-        let mods_str = if mods.is_empty() { String::new() } else { format!(" ({})", mods.join(", ")) };
+    // Each token gives its place relative to the one before it.
+    let (mut line, mut start) = (0, 0);
+    for &[delta_line, delta_start, length, token_type, modifiers] in tokens {
+        line += delta_line;
+        start = if delta_line > 0 { delta_start } else { start + delta_start };
+        let type_name =
+            usize::try_from(token_type).ok().and_then(|t| token_types.get(t)).map_or("unknown", String::as_str);
+        // Bit n of the number stands for modifier n.
+        let modifiers: Vec<&String> =
+            token_modifiers.iter().take(64).enumerate().filter(|(n, _)| modifiers & (1 << n) != 0).map(|(_, m)| m).collect();
         lines.push(format!(
-            "line {}:{} len={} — {type_name}{mods_str}",
-            cur_line + 1, cur_start + 1, length
+            "line {}:{} len={length} — {type_name}{}",
+            line + 1, start + 1, in_parentheses(&modifiers)
         ));
     }
-    lines.join("\n")
+    joined(&lines).unwrap_or_else(|| "No semantic tokens.".into())
 }
 
 pub fn format_inlay_hints(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No inlay hints.".into();
-    };
-    let Some(hints) = result.as_array() else {
-        return "No inlay hints.".into();
-    };
-    if hints.is_empty() {
-        return "No inlay hints.".into();
-    }
-    hints.iter().map(|h| {
-        let line = h["position"]["line"].as_u64().unwrap_or(0) + 1;
-        let col = h["position"]["character"].as_u64().unwrap_or(0) + 1;
-        let label = match &h["label"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.iter()
-                .filter_map(|p| p.get("value").and_then(|v| v.as_str()))
-                .collect::<Vec<_>>().join(""),
-            _ => "?".into(),
-        };
-        let kind = match h.get("kind").and_then(Value::as_u64) {
-            Some(1) => " [type]",
-            Some(2) => " [param]",
-            _ => "",
-        };
-        format!("line {line}:{col}{kind}  {label}")
-    }).collect::<Vec<_>>().join("\n")
+    let lines: Vec<String> = entries(&resp["result"])
+        .iter()
+        .map(|h| {
+            let place = line_col(&h["position"]).unwrap_or_else(|| "?:?".into());
+            let label = match &h["label"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect(),
+                _ => "?".into(),
+            };
+            let kind = match h["kind"].as_u64() {
+                Some(1) => " [type]",
+                Some(2) => " [param]",
+                _ => "",
+            };
+            format!("line {place}{kind}  {label}")
+        })
+        .collect();
+    joined(&lines).unwrap_or_else(|| "No inlay hints.".into())
 }
 
-fn completion_kind(kind: u64) -> &'static str {
-    match kind {
+fn completion_kind(kind: u64) -> Option<&'static str> {
+    Some(match kind {
         1 => "Text", 2 => "Method", 3 => "Function", 4 => "Constructor",
         5 => "Field", 6 => "Variable", 7 => "Class", 8 => "Interface",
         9 => "Module", 10 => "Property", 13 => "Enum", 14 => "Keyword",
-        15 => "Snippet", 25 => "TypeParam", _ => "",
-    }
+        15 => "Snippet", 25 => "TypeParam", _ => return None,
+    })
 }
 
-pub fn format_context(
-    hover: &Value,
-    definition: &Value,
-    references: &Value,
-    diagnostics: &Value,
-    source: Option<&str>,
-    profile: &dyn ServerProfile,
-) -> String {
-    let mut out = String::new();
+/// The answers `query context` puts together.
+pub struct ContextAnswers {
+    pub hover: Value,
+    pub definition: Value,
+    pub references: Value,
+    pub diagnostics: Value,
+}
 
-    // Hover
-    let hover_text = match hover.get("result").filter(|v| !v.is_null()) {
-        Some(_) => {
-            let s = format_hover(hover, profile);
-            if s == "No hover information found." { None } else { Some(s) }
-        }
-        None => None,
-    };
-    if let Some(text) = hover_text {
-        out.push_str("## Hover\n");
-        out.push_str(&text);
-        out.push('\n');
+pub fn format_context(answers: &ContextAnswers, source: Option<&str>, profile: &dyn ServerProfile) -> String {
+    let references = unique_locations(entries(&answers.references["result"]));
+    let sections = [
+        ("## Hover".to_owned(), hover_text(&answers.hover, profile)),
+        ("## Definition".to_owned(), locations_text(&answers.definition)),
+        (format!("## References ({})", references.len()), first_of(&references, 12)),
+        ("## Diagnostics".to_owned(), diagnostics_text(&answers.diagnostics, &Shown::ByProfile { profile, source })),
+    ];
+    let shown: Vec<String> =
+        sections.into_iter().filter_map(|(title, text)| Some(format!("{title}\n{}\n", text?))).collect();
+    let text = if shown.is_empty() { "No information available.\n".to_owned() } else { shown.join("\n") };
+    format!("{text}---\n")
+}
+
+/// The first `max` of `lines`, and how many more there are. `None` if there are none.
+fn first_of(lines: &[String], max: usize) -> Option<String> {
+    let mut text = joined(&lines[..lines.len().min(max)])?;
+    if lines.len() > max {
+        let _ = write!(text, "\n... and {} more", lines.len() - max);
     }
-
-    // Definition
-    let def_text = match definition.get("result").filter(|v| !v.is_null()) {
-        Some(_) => {
-            let s = format_definition(definition);
-            if s == "No definition found." { None } else { Some(s) }
-        }
-        None => None,
-    };
-    if let Some(text) = def_text {
-        if !out.is_empty() { out.push('\n'); }
-        out.push_str("## Definition\n");
-        out.push_str(&text);
-        out.push('\n');
-    }
-
-    // References
-    if let Some(result) = references.get("result").filter(|v| !v.is_null())
-        && let Some(arr) = result.as_array().filter(|a| !a.is_empty()) {
-            let deduped = dedup_locations(arr);
-            let total = deduped.len();
-            let cap = total.min(12);
-            if !out.is_empty() { out.push('\n'); }
-            let _ = writeln!(out, "## References ({total})");
-            for loc in &deduped[..cap] {
-                out.push_str(&format_location(loc));
-                out.push('\n');
-            }
-            if total > 12 {
-                let _ = writeln!(out, "... and {} more", total - 12);
-            }
-        }
-
-    // Diagnostics
-    let diag_text = match diagnostics.get("result").filter(|v| !v.is_null()) {
-        Some(_) => {
-            let s = format_diagnostics(diagnostics, source, false, profile);
-            if s == "No diagnostics." { None } else { Some(s) }
-        }
-        None => None,
-    };
-    if let Some(text) = diag_text {
-        if !out.is_empty() { out.push('\n'); }
-        out.push_str("## Diagnostics\n");
-        out.push_str(&text);
-        out.push('\n');
-    }
-
-    if out.is_empty() {
-        out.push_str("No information available.\n");
-    }
-    out.push_str("---\n");
-    out
+    Some(text)
 }
 
 pub fn format_completion(resp: &Value) -> String {
-    let Some(result) = resp.get("result").filter(|v| !v.is_null()) else {
-        return "No completions.".into();
-    };
-    let items = if let Some(arr) = result.as_array() {
-        arr
-    } else if let Some(arr) = result.get("items").and_then(|v| v.as_array()) {
-        arr
-    } else {
-        return "No completions.".into();
-    };
-    if items.is_empty() {
-        return "No completions.".into();
-    }
-    let cap = items.len().min(30);
-    let mut lines: Vec<String> = items[..cap]
+    let result = &resp["result"];
+    let items = if result.is_array() { result } else { &result["items"] };
+    let lines: Vec<String> = entries(items)
         .iter()
         .map(|item| {
             let label = item["label"].as_str().unwrap_or("?");
-            let detail = item.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-            let kind = completion_kind(item["kind"].as_u64().unwrap_or(0));
-            let kind_str = if kind.is_empty() { String::new() } else { format!("[{kind}] ") };
-            let detail_str = if detail.is_empty() { String::new() } else { format!(" — {detail}") };
-            format!("{kind_str}{label}{detail_str}")
+            let kind = item["kind"].as_u64().and_then(completion_kind).map_or_default(|k| format!("[{k}] "));
+            format!("{kind}{label}{}", detail(item))
         })
         .collect();
-    if items.len() > 30 {
-        lines.push(format!("... and {} more", items.len() - 30));
-    }
-    lines.join("\n")
+    first_of(&lines, 30).unwrap_or_else(|| "No completions.".into())
 }
 
 #[cfg(test)]
@@ -699,9 +509,7 @@ mod tests {
     #[test]
     fn command_links_become_their_text_and_normal_links_stay() {
         let md = "[run](command:foo?x) and [docs](https://example.com)";
-        assert_eq!(strip_command_links(md), "run and [docs](https://example.com)");
-        // Not a link at all, or an unfinished one: left as it is.
-        assert_eq!(strip_command_links("a ](command:x"), "a ](command:x");
+        assert_eq!(format_hover(&hover(md), &*servers::generic()), "run and [docs](https://example.com)");
     }
 
     fn hover(md: &str) -> Value {
@@ -744,15 +552,19 @@ mod tests {
         json!({"result": {"items": items}})
     }
 
+    fn by_profile<'a>(profile: &'a dyn ServerProfile, src: &'a str) -> Shown<'a> {
+        Shown::ByProfile { profile, source: Some(src) }
+    }
+
     #[test]
     fn diagnostics_go_through_the_profile_and_all_shows_everything() {
         let src = "@Composable\nfun Foo() {}\n";
         let resp = diagnostics(&[function_name_warning()]);
         let kotlin = servers::by_name("kotlin-lsp").unwrap();
-        assert_eq!(format_diagnostics(&resp, Some(src), false, &*kotlin), "No diagnostics.");
-        assert!(format_diagnostics(&resp, Some(src), true, &*kotlin).contains("Foo"));
+        assert_eq!(format_diagnostics(&resp, &by_profile(&*kotlin, src)), "No diagnostics.");
+        assert!(format_diagnostics(&resp, &Shown::All).contains("Foo"));
         // Another server's diagnostics are shown whatever the source says.
-        assert!(format_diagnostics(&resp, Some(src), false, &*servers::generic()).contains("Foo"));
+        assert!(format_diagnostics(&resp, &by_profile(&*servers::generic(), src)).contains("Foo"));
     }
 
     #[test]
@@ -761,8 +573,37 @@ mod tests {
         let other = json!({"code": "SomethingElse", "severity": 2, "message": "unused",
                            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 7}}});
         let resp = diagnostics(&[function_name_warning(), other]);
-        let out = format_diagnostics(&resp, Some(src), false, &*servers::by_name("kotlin-lsp").unwrap());
+        let out = format_diagnostics(&resp, &by_profile(&*servers::by_name("kotlin-lsp").unwrap(), src));
         assert_eq!(out.lines().count(), 1, "{out}");
         assert!(out.contains("unused"));
+    }
+
+    #[test]
+    fn a_missing_place_is_not_shown_as_the_first_line() {
+        // `workspace/symbol` may give a location without a range.
+        assert_eq!(format_location(&json!({"uri": "file:///a.rs"})), "/a.rs");
+        let resp = diagnostics(&[json!({"severity": 1, "message": "m"})]);
+        assert_eq!(format_diagnostics(&resp, &Shown::All), "[ERROR] line ?:? — m");
+    }
+
+    #[test]
+    fn a_definition_can_be_a_location_or_a_list_of_locations_or_links() {
+        let range = json!({"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}});
+        let location = json!({"uri": "file:///a.rs", "range": range});
+        let link = json!({"targetUri": "file:///a.rs", "targetRange": range, "targetSelectionRange": range});
+        for result in [location.clone(), json!([location, location]), json!([link])] {
+            assert_eq!(format_locations(&json!({"result": result}), "none"), "/a.rs:2:3");
+        }
+        for result in [Value::Null, json!([])] {
+            assert_eq!(format_locations(&json!({"result": result}), "none"), "none");
+        }
+    }
+
+    #[test]
+    fn a_long_list_ends_with_how_many_more_there_are() {
+        let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(first_of(&lines(0), 2), None);
+        assert_eq!(first_of(&lines(2), 2).as_deref(), Some("0\n1"));
+        assert_eq!(first_of(&lines(5), 2).as_deref(), Some("0\n1\n... and 3 more"));
     }
 }

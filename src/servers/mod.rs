@@ -17,7 +17,8 @@
 //! in [`KNOWN`], [`by_name`] and [`detect`], and keep its code out of everything
 //! else.
 
-use serde_json::Value;
+use crate::protocol::strings;
+use serde_json::{json, Value};
 
 mod kotlin_lsp;
 
@@ -25,30 +26,71 @@ mod kotlin_lsp;
 pub const KNOWN: &[&str] = &["generic", "kotlin-lsp"];
 
 /// Project import state, for servers that report it. Not part of the protocol, so
-/// only a profile ever fills it in; for every other server it stays empty.
-#[derive(Default)]
-pub struct ImportState {
-    /// The server announced a project import.
-    pub expected: bool,
-    /// The server reported the import as finished (successfully or not).
-    pub finished: bool,
-    /// One message per folder that was not imported, from the last finished import.
-    pub failures: Vec<String>,
+/// only a profile ever changes it; for every other server it stays `NotReported`.
+/// `lsp-client/status` and `session status --json` give it as JSON.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ImportState {
+    /// The server never announced an import (most servers).
+    #[default]
+    NotReported,
+    /// An import is announced or in progress. `earlier_problems` are those of the one
+    /// that finished before it.
+    Running { earlier_problems: Vec<String> },
+    /// The last import is done, with one message per folder that was not imported.
+    Finished { problems: Vec<String> },
 }
 
 impl ImportState {
-    /// For `lsp-client/status`: `"none"` if the server never announced an import
-    /// (most servers), `"running"` while one is in progress, `"problem"` if the last
-    /// one left a folder not imported, otherwise `"ok"`.
-    pub fn state(&self) -> &'static str {
-        if !self.expected {
-            "none"
-        } else if !self.finished {
-            "running"
-        } else if !self.failures.is_empty() {
-            "problem"
-        } else {
-            "ok"
+    /// One message per folder that was not imported, from the last finished import.
+    pub fn problems(&self) -> &[String] {
+        match self {
+            ImportState::NotReported => &[],
+            ImportState::Running { earlier_problems: problems } | ImportState::Finished { problems } => problems,
+        }
+    }
+
+    /// An import was announced, or is reported to be in progress.
+    pub fn start(&mut self) {
+        *self = ImportState::Running { earlier_problems: self.problems().to_vec() };
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            ImportState::NotReported => "none",
+            ImportState::Running { .. } => "running",
+            ImportState::Finished { problems } if problems.is_empty() => "ok",
+            ImportState::Finished { .. } => "problem",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"state": self.name(), "problems": self.problems()})
+    }
+
+    /// Read what [`ImportState::to_json`] wrote. `None` for a state this version does
+    /// not know (the daemon can be from another version).
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let problems = strings(&value["problems"]).map(str::to_owned).collect();
+        match value["state"].as_str() {
+            None | Some("none") => Some(ImportState::NotReported),
+            Some("running") => Some(ImportState::Running { earlier_problems: problems }),
+            Some("ok" | "problem") => Some(ImportState::Finished { problems }),
+            Some(_) => None,
+        }
+    }
+
+    /// Warnings to show next to a query's answer: an empty answer from a
+    /// project that was not imported (or is still being imported) does not
+    /// mean there is nothing to find.
+    pub fn query_warnings(&self) -> Vec<String> {
+        match self {
+            ImportState::NotReported => Vec::new(),
+            ImportState::Running { .. } => vec![
+                "Warning: the project import is still running, so results may be incomplete \
+                 (`lsp-client session wait-ready` waits for it)."
+                    .to_owned(),
+            ],
+            ImportState::Finished { problems } => problems.iter().map(|p| format!("Warning: {p}")).collect(),
         }
     }
 }
@@ -127,11 +169,15 @@ pub fn generic() -> Box<dyn ServerProfile> {
     Box::new(Generic)
 }
 
+fn kotlin() -> Box<dyn ServerProfile> {
+    Box::new(kotlin_lsp::KotlinLsp::default())
+}
+
 /// The profile called `name` (one of [`KNOWN`]).
 pub fn by_name(name: &str) -> Option<Box<dyn ServerProfile>> {
     match name {
         "generic" | "none" => Some(generic()),
-        "kotlin-lsp" => Some(Box::new(kotlin_lsp::KotlinLsp::default())),
+        "kotlin-lsp" => Some(kotlin()),
         _ => None,
     }
 }
@@ -139,7 +185,7 @@ pub fn by_name(name: &str) -> Option<Box<dyn ServerProfile>> {
 /// The profile for a server that called itself `server_info_name` in `initialize`.
 fn detect(server_info_name: Option<&str>) -> Box<dyn ServerProfile> {
     if kotlin_lsp::is_kotlin_lsp(server_info_name) {
-        return Box::new(kotlin_lsp::KotlinLsp::default());
+        return kotlin();
     }
     generic()
 }
@@ -150,7 +196,7 @@ fn detect(server_info_name: Option<&str>) -> Box<dyn ServerProfile> {
 /// as starting a server in TCP mode.
 pub fn for_binary(requested: Option<&str>, server_bin: &str) -> Result<Box<dyn ServerProfile>, String> {
     match requested {
-        None | Some("auto") if kotlin_lsp::is_kotlin_lsp_binary(server_bin) => Ok(Box::new(kotlin_lsp::KotlinLsp::default())),
+        None | Some("auto") if kotlin_lsp::is_kotlin_lsp_binary(server_bin) => Ok(kotlin()),
         None | Some("auto") => Ok(generic()),
         Some(name) => select(Some(name), None),
     }
@@ -199,16 +245,44 @@ mod tests {
         assert!(err.contains("bogus") && err.contains("kotlin-lsp") && err.contains("generic"), "{err}");
     }
 
+    fn problem() -> ImportState {
+        ImportState::Finished { problems: vec!["project not imported for /p/".into()] }
+    }
+
     #[test]
-    fn import_state_follows_what_a_profile_records() {
-        let mut st = ImportState::default();
-        assert_eq!(st.state(), "none", "a server that never announces an import");
-        st.expected = true;
-        assert_eq!(st.state(), "running");
-        st.finished = true;
-        assert_eq!(st.state(), "ok");
-        st.failures.push("project not imported for /p/".into());
-        assert_eq!(st.state(), "problem");
+    fn a_new_import_keeps_the_problems_of_the_last_until_it_finishes() {
+        let mut state = ImportState::default();
+        state.start();
+        assert_eq!(state, ImportState::Running { earlier_problems: vec![] });
+        state = problem();
+        state.start();
+        assert_eq!((state.name(), state.problems().len()), ("running", 1));
+    }
+
+    #[test]
+    fn the_import_state_survives_the_trip_from_the_daemon() {
+        let ok = ImportState::Finished { problems: vec![] };
+        let mut again = problem();
+        again.start();
+        let states = [(ImportState::NotReported, "none"), (again, "running"), (ok, "ok"), (problem(), "problem")];
+        for (state, name) in states {
+            let sent = state.to_json();
+            assert_eq!(sent["state"], name);
+            assert_eq!(ImportState::from_json(&sent), Some(state));
+        }
+        // An answer without an import section means the server doesn't report one.
+        assert_eq!(ImportState::from_json(&Value::Null), Some(ImportState::NotReported));
+        assert_eq!(ImportState::from_json(&json!({"state": "paused"})), None);
+    }
+
+    #[test]
+    fn queries_warn_only_when_the_answer_cannot_be_trusted() {
+        assert_eq!(problem().query_warnings(), ["Warning: project not imported for /p/"]);
+        let running = ImportState::Running { earlier_problems: vec![] };
+        assert!(running.query_warnings()[0].contains("still running"));
+        for quiet in [ImportState::NotReported, ImportState::Finished { problems: vec![] }] {
+            assert_eq!(quiet.query_warnings(), [""; 0], "{quiet:?}");
+        }
     }
 
     #[test]

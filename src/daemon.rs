@@ -21,9 +21,12 @@
 //! messages that do not need the server (`lsp-client/status`,
 //! `lsp-client/stop`) are answered without waiting for that lock.
 
-use crate::servers::{self, ServerFacts, ServerProfile};
+use crate::protocol::{self, write_message};
+use crate::servers::{self, ImportState, ServerFacts, ServerProfile};
 use crate::session_file::{unix_timestamp, SessionInfo};
-use crate::transport::MessageReader;
+use crate::text::first_chars;
+use crate::transport::{spawn_error, MessageReader};
+use crate::verbosity::Verbosity;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -37,19 +40,29 @@ use std::time::{Duration, Instant};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // ---------------------------------------------------------------------------
-// Framed write helper (Content-Length: N\r\n\r\n + body)
-// ---------------------------------------------------------------------------
-
-fn send_framed(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
-    let body = value.to_string();
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
-    writer.write_all(body.as_bytes())?;
-    writer.flush()
-}
-
-// ---------------------------------------------------------------------------
 // DaemonCore — owns the connection to the LSP server child process
 // ---------------------------------------------------------------------------
+
+/// The server's profile (see `servers`), which its answer to `initialize` decides.
+enum Profile {
+    /// The server has not answered yet. Its notifications so far are kept, to hand to
+    /// the profile once it is known.
+    Undecided { early: Vec<Value> },
+    Decided(Box<dyn ServerProfile>),
+}
+
+/// What [`DaemonCore::wait_for_idle`] waits for.
+#[derive(Clone, Copy, PartialEq)]
+enum IdleWait {
+    /// The server has been quiet for 500 ms with no open progress tokens, or quiet for
+    /// 2 s even with open tokens.  Used after didOpen/didChange so queries are not held
+    /// up for the whole of a long background import.
+    Settled,
+    /// Every progress token has ended and the server has been quiet for 500 ms, or, if
+    /// it leaves a token open, quiet for 2 s, unless it announced a project import that
+    /// is still running.  Used by `lsp-client/waitIdle`.
+    Done,
+}
 
 struct DaemonCore {
     /// Write end of the server's stdin pipe.
@@ -57,7 +70,7 @@ struct DaemonCore {
     /// Messages arriving from the server's stdout (via a reader thread).
     server_rx: Receiver<Value>,
     next_id: u64,
-    verbose: bool,
+    verbosity: Verbosity,
     /// Tracks URIs the server has opened and their current document version.
     /// Used to convert a repeat textDocument/didOpen into textDocument/didChange
     /// so the server sees updated content without a protocol violation.
@@ -66,29 +79,17 @@ struct DaemonCore {
     /// Kept across calls: servers such as kotlin-lsp run a Gradle import that
     /// can stay silent for minutes while its token is still open.
     pending_progress: HashSet<Value>,
-    /// Server-specific behaviour (see `servers`). Generic until the server has
-    /// answered `initialize` and told us what it is.
-    profile: Box<dyn ServerProfile>,
+    /// Server-specific behaviour.
+    profile: Profile,
     /// What the profile has learned about the server, e.g. that it is importing a
     /// project. Stays empty for servers whose profile knows nothing to record.
     facts: ServerFacts,
-    /// Notifications that arrived before the profile was chosen, to hand to it once
-    /// it is. `None` once that has happened.
-    early: Option<Vec<Value>>,
     /// Answer for the server's "which build tool?" question (`--build-tool`), for the
     /// profiles whose server asks one.
     build_tool: Option<String>,
     /// Copy of the import state for `lsp-client/status`, which must be answered
     /// while another client holds the server lock.
-    status: Arc<Mutex<StatusSnapshot>>,
-}
-
-/// What `lsp-client/status` reports about the import, kept up to date by
-/// [`DaemonCore::publish_status`].
-#[derive(Default, Clone)]
-struct StatusSnapshot {
-    import_state: &'static str,
-    import_problems: Vec<String>,
+    status: Arc<Mutex<ImportState>>,
 }
 
 /// Lock a mutex even if a thread panicked while holding it: the daemon's state
@@ -111,25 +112,24 @@ fn server_request_result(method: &str, params: &Value) -> Value {
 }
 
 impl DaemonCore {
-    fn send_raw(&mut self, msg: &Value) -> io::Result<()> {
-        send_framed(self.server_writer.as_mut(), msg)
+    fn send(&mut self, msg: &Value) -> io::Result<()> {
+        write_message(self.server_writer.as_mut(), msg)
     }
 
     /// Switch to `profile` (chosen after `initialize`), and let it see the
     /// notifications the server sent before we knew which profile to use.
-    fn use_profile(&mut self, profile: Box<dyn ServerProfile>) {
-        self.profile = profile;
-        for msg in self.early.take().unwrap_or_default() {
-            self.profile.on_message(&msg, &mut self.facts);
+    fn use_profile(&mut self, mut profile: Box<dyn ServerProfile>) {
+        if let Profile::Undecided { early } = &self.profile {
+            for msg in early {
+                profile.on_message(msg, &mut self.facts);
+            }
         }
+        self.profile = Profile::Decided(profile);
         self.publish_status();
     }
 
     fn publish_status(&self) {
-        *lock(&self.status) = StatusSnapshot {
-            import_state: self.facts.import.state(),
-            import_problems: self.facts.import.failures.clone(),
-        };
+        *lock(&self.status) = self.facts.import.clone();
     }
 
     /// Notes for `lsp-client/waitIdle` that are not failures.
@@ -138,7 +138,7 @@ impl DaemonCore {
         // --build-tool only answers a question; if an import finished without one,
         // the server chose by itself, possibly from an answer it remembered (#38).
         if let Some(tool) = &self.build_tool
-            && self.facts.import.finished
+            && matches!(self.facts.import, ImportState::Finished { .. })
             && !self.facts.build_tool_asked
         {
             notes.push(format!(
@@ -155,10 +155,8 @@ impl DaemonCore {
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let mut msg = json!({"jsonrpc":"2.0","id":id,"method":method});
-        msg["params"] = params;
-        self.send_raw(&msg).map_err(|e| format!("write to server: {e}"))?;
-        if self.verbose {
+        self.send(&protocol::request(id, method, params)).map_err(|e| format!("write to server: {e}"))?;
+        if self.verbosity.is_verbose() {
             eprintln!("[DAEMON] >>> {method} (id={id})");
         }
         loop {
@@ -167,7 +165,7 @@ impl DaemonCore {
                 continue;
             }
             if resp.get("id") == Some(&json!(id)) {
-                if self.verbose {
+                if self.verbosity.is_verbose() {
                     eprintln!("[DAEMON] <<< response (id={id})");
                 }
                 return Ok(resp);
@@ -176,9 +174,7 @@ impl DaemonCore {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
-        let mut msg = json!({"jsonrpc":"2.0","method":method});
-        msg["params"] = params;
-        self.send_raw(&msg)
+        self.send(&protocol::notification(method, params))
     }
 
     /// Handle a server-initiated message (request or notification): ack
@@ -188,13 +184,15 @@ impl DaemonCore {
         let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
             return false;
         };
-        if let Some(early) = &mut self.early
-            && msg.get("id").is_none()
-        {
-            early.push(msg.clone());
+        match &mut self.profile {
+            // A request is answered below, once and for all: only notifications can wait.
+            Profile::Undecided { early } if msg.get("id").is_none() => early.push(msg.clone()),
+            Profile::Undecided { .. } => {}
+            Profile::Decided(profile) => {
+                profile.on_message(msg, &mut self.facts);
+                self.publish_status();
+            }
         }
-        self.profile.on_message(msg, &mut self.facts);
-        self.publish_status();
         match method {
             // A created token only counts once it begins: kotlin-lsp creates
             // tokens and then cancels the create request without using them.
@@ -211,10 +209,10 @@ impl DaemonCore {
                     }
                     _ => {}
                 }
-                if self.verbose {
-                    let v = &msg["params"]["value"];
-                    let text = v["title"].as_str().or_else(|| v["message"].as_str()).unwrap_or("");
-                    let pct = v["percentage"].as_u64().map_or_default(|p| format!(" {p}%"));
+                if self.verbosity.is_verbose() {
+                    let value = &msg["params"]["value"];
+                    let text = protocol::progress_text(value);
+                    let pct = value["percentage"].as_u64().map_or_default(|p| format!(" {p}%"));
                     eprintln!(
                         "[DAEMON] $/progress {kind}{pct} {text} (pending: {})",
                         self.pending_progress.len()
@@ -222,41 +220,29 @@ impl DaemonCore {
                 }
             }
             _ => {
-                if self.verbose {
-                    let params = msg["params"].to_string();
-                    let cut = params.char_indices().nth(400).map_or(params.len(), |(i, _)| i);
-                    eprintln!("[DAEMON] <<< {method} {}", &params[..cut]);
+                if self.verbosity.is_verbose() {
+                    eprintln!("[DAEMON] <<< {method} {}", first_chars(&msg["params"].to_string(), 400));
                 }
             }
         }
         if let Some(id) = msg.get("id") {
-            let result = self
-                .profile
-                .answer_request(method, &msg["params"], self.build_tool.as_deref())
-                .unwrap_or_else(|| server_request_result(method, &msg["params"]));
-            if self.verbose && method == "window/showMessageRequest" {
+            let params = &msg["params"];
+            let from_profile = match &mut self.profile {
+                Profile::Undecided { .. } => None,
+                Profile::Decided(profile) => profile.answer_request(method, params, self.build_tool.as_deref()),
+            };
+            let result = from_profile.unwrap_or_else(|| server_request_result(method, params));
+            if self.verbosity.is_verbose() && method == "window/showMessageRequest" {
                 eprintln!("[DAEMON] answering {method} with {result}");
             }
-            let ack = json!({"jsonrpc":"2.0","id":id,"result":result});
-            let _ = self.send_raw(&ack);
+            let _ = self.send(&protocol::response(id, result));
         }
         true
     }
 
-    /// Drain server messages until the server is idle, or `max_wait` elapses.
-    ///
-    /// `strict == false` ("settle"): return once the server has been quiet for
-    /// 500 ms with no open progress tokens, or quiet for 2 s even with open
-    /// tokens.  Used after didOpen/didChange so queries are not held up for the
-    /// whole of a long background import.
-    ///
-    /// `strict == true`: return only once every progress token has ended and
-    /// the server has been quiet for 500 ms, or, if it leaves a token open, quiet
-    /// for 2 s, unless it announced a project import that is still running.
-    /// Used by `lsp-client/waitIdle`.
-    ///
-    /// Returns `true` if idle was reached, `false` on timeout.
-    fn wait_for_idle(&mut self, max_wait: Duration, strict: bool) -> bool {
+    /// Drain server messages until the server is as idle as `wait` asks, or `max_wait`
+    /// elapses.  Returns whether it got there.
+    fn wait_for_idle(&mut self, max_wait: Duration, wait: IdleWait) -> bool {
         let deadline = Instant::now() + max_wait;
         let mut last_activity = Instant::now();
         loop {
@@ -271,7 +257,7 @@ impl DaemonCore {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let quiet = last_activity.elapsed();
-                    let import_running = self.facts.import.expected && !self.facts.import.finished;
+                    let import_running = matches!(self.facts.import, ImportState::Running { .. });
                     let idle = self.pending_progress.is_empty()
                         && !import_running
                         && quiet >= Duration::from_millis(500);
@@ -280,7 +266,7 @@ impl DaemonCore {
                     // exception is a project import the server announced and has not
                     // finished (kotlin-lsp's Gradle sync): that is waited for, however
                     // quiet it is, until `max_wait`.
-                    let quiet_done = quiet >= Duration::from_secs(2) && !(strict && import_running);
+                    let quiet_done = quiet >= Duration::from_secs(2) && !(wait == IdleWait::Done && import_running);
                     if idle || quiet_done {
                         return true;
                     }
@@ -299,9 +285,9 @@ impl DaemonCore {
 struct Shared {
     core: Mutex<DaemonCore>,
     /// Same as the core's, reachable without the server lock.
-    status: Arc<Mutex<StatusSnapshot>>,
+    status: Arc<Mutex<ImportState>>,
     init_result: Value,
-    verbose: bool,
+    verbosity: Verbosity,
     /// Set by `lsp-client/stop`, or when the server is gone.
     stop: AtomicBool,
     /// The server stopped answering: skip the graceful shutdown.
@@ -322,15 +308,29 @@ impl Shared {
     }
 }
 
+/// The server could not be written to, so it is gone.
+struct ServerGone;
+
+/// Pass a client's message on to the server. If that fails the daemon stops.
+fn forward(core: &mut DaemonCore, msg: &Value, shared: &Shared) -> std::result::Result<(), ServerGone> {
+    core.send(msg).map_err(|e| {
+        if core.verbosity.is_verbose() {
+            eprintln!("[DAEMON] write to server failed: {e}");
+        }
+        shared.server_gone();
+        ServerGone
+    })
+}
+
 /// Handle one connected CLI client until it disconnects.  Asks the daemon to
 /// stop (through `shared`) on `lsp-client/stop`, or if the server is gone.
 fn handle_connection(stream: UnixStream, shared: &Shared) {
     // Not from the core: that would wait for the server lock.
-    let verbose = shared.verbose;
+    let verbosity = shared.verbosity;
     let mut reader = match stream.try_clone() {
         Ok(s) => MessageReader::new(s),
         Err(e) => {
-            if verbose {
+            if verbosity.is_verbose() {
                 eprintln!("[DAEMON] failed to clone socket: {e}");
             }
             return;
@@ -344,10 +344,13 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
         };
         shared.touch();
 
-        let method = msg.get("method").and_then(|v| v.as_str());
-        let has_id = msg.get("id").is_some();
+        let method = msg["method"].as_str();
+        let mut answer = |result: Value| {
+            // A client that has gone is noticed by the next read.
+            let _ = write_message(&mut writer, &protocol::response(&msg["id"], result));
+        };
 
-        if verbose
+        if verbosity.is_verbose()
             && let Some(m) = method {
                 eprintln!("[DAEMON] client >>> {m}");
             }
@@ -359,17 +362,14 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
             Some("initialize") => {
                 // Return the cached init result so the client's LspSession works
                 // without modification.
-                let resp =
-                    json!({"jsonrpc":"2.0","id":msg["id"],"result":shared.init_result});
-                let _ = send_framed(&mut writer, &resp);
+                answer(shared.init_result.clone());
             }
             Some("initialized") => {
                 // Already done — absorb silently (notification, no response).
             }
             Some("shutdown") => {
                 // Keep the server alive; just satisfy the client's request.
-                let resp = json!({"jsonrpc":"2.0","id":msg["id"],"result":null});
-                let _ = send_framed(&mut writer, &resp);
+                answer(Value::Null);
             }
             Some("exit") => {
                 // Client is done — close this connection, daemon keeps running.
@@ -393,17 +393,11 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
                         core.observe(&queued);
                     }
                 }
-                let status = lock(&shared.status).clone();
-                let result = json!({
+                answer(json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "build": crate::session_file::build_id(),
-                    "import": {
-                        "state": status.import_state,
-                        "problems": status.import_problems,
-                    },
-                });
-                let resp = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
-                let _ = send_framed(&mut writer, &resp);
+                    "import": lock(&shared.status).to_json(),
+                }));
             }
             Some("lsp-client/waitIdle") => {
                 // Block until the server finishes all in-progress work, then
@@ -412,35 +406,30 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
                     .as_u64()
                     .map_or(Duration::from_secs(300), Duration::from_millis);
                 let mut core = lock(&shared.core);
-                let idle = core.wait_for_idle(max_wait, true);
+                let idle = core.wait_for_idle(max_wait, IdleWait::Done);
                 let result = json!({
                     "status": if idle { "idle" } else { "timeout" },
-                    "importFailures": core.facts.import.failures,
+                    "importFailures": core.facts.import.problems(),
                     "notes": core.notes(),
                 });
                 drop(core);
-                let resp = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
-                let _ = send_framed(&mut writer, &resp);
+                answer(result);
             }
 
             // ------------------------------------------------------------------
             // Notifications (no id): forward to server, wait for it to settle.
             // ------------------------------------------------------------------
-            Some(_) if !has_id => {
+            Some(_) if msg.get("id").is_none() => {
                 let mut core = lock(&shared.core);
                 let forwarded = rewrite_repeat_open(&mut core, msg);
-                if let Err(e) = core.send_raw(&forwarded) {
-                    if core.verbose {
-                        eprintln!("[DAEMON] write to server failed: {e}");
-                    }
-                    shared.server_gone();
+                if forward(&mut core, &forwarded, shared).is_err() {
                     return;
                 }
                 // Block until the server finishes any background work triggered
                 // by this notification (e.g., indexing after didOpen/didChange).
                 // The client is already waiting for its next response, so this
                 // delay is invisible to it.
-                core.wait_for_idle(Duration::from_secs(60), false);
+                core.wait_for_idle(Duration::from_secs(60), IdleWait::Settled);
             }
 
             // ------------------------------------------------------------------
@@ -449,14 +438,9 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
             // ------------------------------------------------------------------
             _ => {
                 let mut core = lock(&shared.core);
-                if let Err(e) = core.send_raw(&msg) {
-                    if core.verbose {
-                        eprintln!("[DAEMON] write to server failed: {e}");
-                    }
-                    shared.server_gone();
+                if forward(&mut core, &msg, shared).is_err() {
                     return;
                 }
-                let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let response = loop {
                     let Ok(server_msg) = core.server_rx.recv() else {
                         // server reader thread died
@@ -470,12 +454,12 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
                         continue;
                     }
 
-                    if server_msg.get("id") == Some(&req_id) {
+                    if server_msg.get("id") == msg.get("id") {
                         break server_msg;
                     }
                 };
                 drop(core);
-                let _ = send_framed(&mut writer, &response);
+                let _ = write_message(&mut writer, &response);
             }
         }
     }
@@ -498,17 +482,13 @@ fn rewrite_repeat_open(core: &mut DaemonCore, msg: Value) -> Value {
     *version += 1;
     let new_version = *version;
     let text = msg["params"]["textDocument"]["text"].as_str().unwrap_or("").to_string();
-    if core.verbose {
+    if core.verbosity.is_verbose() {
         eprintln!("[DAEMON] rewriting didOpen → didChange v{new_version} for {uri}");
     }
-    json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didChange",
-        "params": {
-            "textDocument": {"uri": uri, "version": new_version},
-            "contentChanges": [{"text": text}]
-        }
-    })
+    protocol::notification("textDocument/didChange", json!({
+        "textDocument": {"uri": uri, "version": new_version},
+        "contentChanges": [{"text": text}],
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -567,20 +547,19 @@ pub fn run_daemon(
     server_bin: &str,
     server_args: &[&str],
     idle_secs: u64,
-    verbose: bool,
+    verbosity: Verbosity,
     language_id: &str,
     options: DaemonOptions,
 ) -> Result<()> {
     // ---- Spawn the LSP server child process ---------------------------------
 
-    let canonical_root =
-        std::fs::canonicalize(workspace).map_or_else(|_| workspace.to_owned(), |p| p.to_string_lossy().into_owned());
+    let canonical_root = protocol::canonical(workspace);
 
     // With --verbose the server's stderr goes to the terminal, as before.
     // Otherwise it goes to a file next to the session file, so a startup error
     // or a crash message is not lost (`session log`, and `session start` when
     // the server fails).
-    let stderr_file = (!verbose).then(|| crate::session_file::stderr_path(&canonical_root));
+    let stderr_file = (!verbosity.is_verbose()).then(|| crate::session_file::stderr_path(&canonical_root));
     if let Some(parent) = stderr_file.as_ref().and_then(|p| p.parent()) {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -591,13 +570,7 @@ pub fn run_daemon(
         .stdout(Stdio::piped())
         .stderr(if stderr_file.is_some() { Stdio::piped() } else { Stdio::inherit() })
         .spawn()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                format!("'{server_bin}' not found in PATH")
-            } else {
-                format!("failed to spawn {server_bin}: {e}")
-            }
-        })?;
+        .map_err(|e| spawn_error(server_bin, &e))?;
 
     if let (Some(path), Some(server_stderr)) = (stderr_file.clone(), child.stderr.take()) {
         std::thread::spawn(move || copy_capped(server_stderr, &path, STDERR_CAP));
@@ -622,89 +595,36 @@ pub fn run_daemon(
         server_writer: Box::new(server_stdin),
         server_rx: rx,
         next_id: 1,
-        verbose,
+        verbosity,
         opened_versions: HashMap::new(),
         pending_progress: HashSet::new(),
-        profile: servers::generic(),
+        profile: Profile::Undecided { early: Vec::new() },
         facts: ServerFacts::default(),
-        early: Some(Vec::new()),
         build_tool: options.build_tool,
-        status: Arc::new(Mutex::new(StatusSnapshot::default())),
+        status: Arc::default(),
     };
 
     // ---- LSP initialisation -------------------------------------------------
 
-    let root_uri = format!("file://{canonical_root}");
-    let basename = std::path::Path::new(&canonical_root)
-        .file_name()
-        .map_or_default(|n| n.to_string_lossy().to_string());
-
-    if verbose {
+    if verbosity.is_verbose() {
         eprintln!("[DAEMON] initialising {server_bin} for {canonical_root}");
     }
-
-    let mut init_params = json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {
-                    "hover":      {"contentFormat": ["plaintext", "markdown"]},
-                    "completion": {"completionItem": {"snippetSupport": false}},
-                    "definition": {},
-                    "implementation": {},
-                    "typeDefinition": {},
-                    "callHierarchy": {},
-                    "references": {},
-                    "documentSymbol": {},
-                    "diagnostic": {},
-                    "formatting": {},
-                    "signatureHelp": {
-                        "signatureInformation": {
-                            "parameterInformation": {"labelOffsetSupport": true}
-                        },
-                    },
-                    "codeAction": {
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": ["quickfix", "source.organizeImports"]
-                            }
-                        },
-                    },
-                    "rename": {},
-                    "semanticTokens": {
-                        "requests":       {"full": true, "range": true},
-                        "tokenTypes":     [],
-                        "tokenModifiers": [],
-                        "formats":        ["relative"],
-                    },
-                    "inlayHint": {},
-                },
-                "workspace": {"symbol": {}},
-                // Without this, servers (e.g. rust-analyzer) send no $/progress,
-                // and wait_for_idle cannot tell when indexing has finished.
-                "window": {"workDoneProgress": true},
-            },
-            "workspaceFolders": [{"uri": root_uri, "name": basename}],
-    });
-    if let Some(opts) = options.initialization_options {
-        init_params["initializationOptions"] = opts;
-    }
+    let init_params = protocol::initialize_params(&canonical_root, options.initialization_options);
     let init_resp = core.request("initialize", init_params)?;
 
     // Now the server has said what it is, choose its profile (see `servers`).
     let server_name = init_resp["result"]["serverInfo"]["name"].as_str();
-    core.use_profile(servers::select(options.profile.as_deref(), server_name)?);
-    if verbose {
-        eprintln!("[DAEMON] server profile: {}", core.profile.name());
+    let profile = servers::select(options.profile.as_deref(), server_name)?;
+    let profile_name = profile.name();
+    core.use_profile(profile);
+    if verbosity.is_verbose() {
+        eprintln!("[DAEMON] server profile: {profile_name}");
     }
 
     core.notify("initialized", json!({}))?;
-    core.wait_for_idle(Duration::from_secs(60), false);
+    core.wait_for_idle(Duration::from_secs(60), IdleWait::Settled);
 
-    let init_result = init_resp
-        .get("result")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let init_result = init_resp["result"].clone();
 
     // ---- Unix domain socket -------------------------------------------------
 
@@ -719,15 +639,15 @@ pub fn run_daemon(
     let info = SessionInfo {
         workspace: canonical_root.clone(),
         server: server_bin.to_owned(),
-        language_id: language_id.to_owned(),
+        language_id: Some(language_id.to_owned()),
         pid: std::process::id(),
         socket: socket_path.clone(),
         started_at: unix_timestamp(),
         initialized: true,
         server_log: core.facts.server_log.clone(),
         server_stderr: stderr_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        profile: core.profile.name().to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        profile: Some(profile_name.to_owned()),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         build: crate::session_file::build_id(),
     };
     info.save()?;
@@ -742,7 +662,7 @@ pub fn run_daemon(
         status: core.status.clone(),
         core: Mutex::new(core),
         init_result,
-        verbose,
+        verbosity,
         stop: AtomicBool::new(false),
         server_dead: AtomicBool::new(false),
         active: AtomicUsize::new(0),
@@ -761,7 +681,7 @@ pub fn run_daemon(
                 let _ = stream.set_nonblocking(false);
                 shared.touch();
                 shared.active.fetch_add(1, Ordering::SeqCst);
-                if verbose {
+                if verbosity.is_verbose() {
                     eprintln!("[DAEMON] client connected");
                 }
                 let shared = Arc::clone(&shared);
@@ -769,7 +689,7 @@ pub fn run_daemon(
                     handle_connection(stream, &shared);
                     shared.touch();
                     shared.active.fetch_sub(1, Ordering::SeqCst);
-                    if verbose {
+                    if verbosity.is_verbose() {
                         eprintln!("[DAEMON] client disconnected");
                     }
                 });
@@ -842,14 +762,13 @@ mod tests {
             server_writer: Box::new(io::sink()),
             server_rx: rx,
             next_id: 1,
-            verbose: false,
+            verbosity: Verbosity::Quiet,
             opened_versions: HashMap::new(),
             pending_progress: HashSet::new(),
-            profile: servers::generic(),
+            profile: Profile::Undecided { early: Vec::new() },
             facts: ServerFacts::default(),
-            early: Some(Vec::new()),
             build_tool: None,
-            status: Arc::new(Mutex::new(StatusSnapshot::default())),
+            status: Arc::default(),
         }
     }
 
@@ -865,10 +784,11 @@ mod tests {
         let mut core = core_for_test();
         // Sent while `initialize` is still being answered: nobody knows the server yet.
         core.observe(&failed_import());
-        assert_eq!(core.facts.import.failures, [""; 0]);
+        assert_eq!(core.facts.import, ImportState::NotReported);
         core.use_profile(servers::by_name("kotlin-lsp").unwrap());
-        assert_eq!(core.facts.import.failures.len(), 1);
-        assert!(core.early.is_none());
+        assert_eq!(core.facts.import.problems().len(), 1);
+        assert_eq!(*lock(&core.status), core.facts.import);
+        assert!(matches!(core.profile, Profile::Decided(_)));
     }
 
     #[test]
@@ -877,7 +797,7 @@ mod tests {
         core.observe(&failed_import());
         core.use_profile(servers::generic());
         core.observe(&failed_import());
-        assert!(!core.facts.import.expected && core.facts.import.failures.is_empty());
+        assert_eq!(core.facts.import, ImportState::NotReported);
     }
 
     #[test]
@@ -914,8 +834,7 @@ mod tests {
         let mut core = core_for_test();
         core.build_tool = Some("maven".into());
         assert!(core.notes().is_empty(), "no import yet");
-        core.facts.import.expected = true;
-        core.facts.import.finished = true;
+        core.facts.import = ImportState::Finished { problems: vec![] };
         let notes = core.notes();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("--build-tool maven was not used"), "{}", notes[0]);
@@ -931,6 +850,6 @@ mod tests {
         // Only notifications are kept; a request has an id and is answered on the spot.
         let mut core = core_for_test();
         core.observe(&json!({"jsonrpc": "2.0", "id": 7, "method": "intellij/workspaceImportState", "params": {}}));
-        assert_eq!(core.early.as_ref().map(Vec::len), Some(0));
+        assert!(matches!(&core.profile, Profile::Undecided { early } if early.is_empty()));
     }
 }

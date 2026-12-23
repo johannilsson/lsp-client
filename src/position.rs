@@ -1,66 +1,57 @@
 //! Explains an empty answer to a position query: says what is at the position,
 //! so a column that landed on whitespace is not mistaken for "no definition".
 
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+use crate::text::{is_ident, line_at};
+
+/// An identifier on a line.
+pub struct Identifier {
+    /// 0-based index of its first character on the line.
+    pub start: usize,
+    pub text: String,
 }
 
-/// The identifiers on a line, as (0-based character index, text).
-pub fn identifiers(line: &str) -> Vec<(usize, String)> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if is_ident(chars[i]) {
-            let start = i;
-            while i < chars.len() && is_ident(chars[i]) {
-                i += 1;
-            }
-            out.push((start, chars[start..i].iter().collect()));
-        } else {
-            i += 1;
-        }
+impl Identifier {
+    /// How many characters the one at `index` is from this identifier; 0 is inside it.
+    fn distance(&self, index: usize) -> usize {
+        let last = self.start + self.text.chars().count() - 1;
+        self.start.saturating_sub(index).max(index.saturating_sub(last))
     }
-    out
+}
+
+/// The identifiers on a line, in order.
+pub fn identifiers(line: &str) -> Vec<Identifier> {
+    let mut found: Vec<Identifier> = Vec::new();
+    let mut inside = false;
+    for (index, c) in line.chars().enumerate() {
+        if is_ident(c) {
+            match found.last_mut() {
+                Some(word) if inside => word.text.push(c),
+                _ => found.push(Identifier { start: index, text: c.into() }),
+            }
+        }
+        inside = is_ident(c);
+    }
+    found
 }
 
 /// What is at 1-based `line`:`col` of `text`, for a query that found nothing.
 /// Columns count characters.
 pub fn describe(text: &str, line: u32, col: u32) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let Some(src) = lines.get((line as usize).wrapping_sub(1)) else {
-        return format!("line {line} is past the end of the file ({} lines)", lines.len());
+    let Some(src) = line_at(text, line) else {
+        return format!("line {line} is past the end of the file ({} lines)", text.lines().count());
     };
-    let chars: Vec<char> = src.chars().collect();
-    let idx = (col as usize).wrapping_sub(1);
-    if col == 0 || idx >= chars.len() {
-        return format!("column {col} is past the end of line {line} ({} characters)", chars.len());
-    }
-    if is_ident(chars[idx]) {
-        let mut start = idx;
-        while start > 0 && is_ident(chars[start - 1]) {
-            start -= 1;
+    let index = (col as usize).wrapping_sub(1); // column 0 is no column: past every end
+    let Some(at) = src.chars().nth(index) else {
+        return format!("column {col} is past the end of line {line} ({} characters)", src.chars().count());
+    };
+    let nearest = identifiers(src).into_iter().min_by_key(|word| word.distance(index));
+    let what = if at.is_whitespace() { "whitespace".to_owned() } else { format!("`{at}`") };
+    match nearest {
+        Some(Identifier { start, text }) if is_ident(at) => {
+            format!("{line}:{col} is inside `{text}` (starts at column {}); the server has no answer for it", start + 1)
         }
-        let mut end = idx;
-        while end + 1 < chars.len() && is_ident(chars[end + 1]) {
-            end += 1;
-        }
-        let word: String = chars[start..=end].iter().collect();
-        return format!("{line}:{col} is inside `{word}` (starts at column {}); the server has no answer for it", start + 1);
-    }
-    let what = if chars[idx].is_whitespace() { "whitespace".to_owned() } else { format!("`{}`", chars[idx]) };
-    // Nearest identifier on the same line, by distance from the cursor.
-    let best = identifiers(src)
-        .into_iter()
-        .map(|(start, word)| {
-            let end = start + word.chars().count() - 1;
-            let dist = if idx < start { start - idx } else { idx - end };
-            (dist, start, word)
-        })
-        .min_by_key(|(dist, _, _)| *dist);
-    match best {
-        Some((_, start, word)) => {
-            format!("no symbol at {line}:{col} ({what}); nearest identifier: `{word}` at {line}:{}", start + 1)
+        Some(Identifier { start, text }) => {
+            format!("no symbol at {line}:{col} ({what}); nearest identifier: `{text}` at {line}:{}", start + 1)
         }
         None => format!("no symbol at {line}:{col} ({what}); there is no identifier on that line"),
     }
