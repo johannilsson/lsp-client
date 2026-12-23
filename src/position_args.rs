@@ -53,7 +53,7 @@ pub fn find_symbol(text: &str, line: u32, name: &str) -> Result<(u32, usize), St
         .ok_or_else(|| format!("line {line} is past the end of the file"))?;
     let hits: Vec<usize> = identifiers(src).into_iter().filter(|(_, w)| w == name).map(|(c, _)| c).collect();
     match hits.first() {
-        Some(&start) => Ok((start as u32 + 1, hits.len())),
+        Some(&start) => Ok((u32::try_from(start).map_err(|_| format!("line {line} is too long"))? + 1, hits.len())),
         None => Err(format!("`{name}` is not on line {line}: {}", src.trim())),
     }
 }
@@ -125,7 +125,7 @@ pub fn expand(
     };
     // With --symbol: the file and the line, then (for rename) the new name.
     let command = out[positions[1]].clone();
-    let extra = if command == "rename" { 1 } else { 0 };
+    let extra = usize::from(command == "rename");
     if after_file == 0 {
         return Err("--symbol needs the line: <file> <line> --symbol <name>, or <file>:<line> --symbol <name>".into());
     }
@@ -152,7 +152,7 @@ mod tests {
     fn run(args: &[&str]) -> Result<Expanded, String> {
         let flags: HashSet<String> = ["--root".to_owned()].into();
         expand(
-            args.iter().map(|s| s.to_string()).collect(),
+            args.iter().map(ToString::to_string).collect(),
             &flags,
             &|_| Some(SRC.to_owned()),
             &|p| p == "weird:1",

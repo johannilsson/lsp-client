@@ -9,8 +9,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The version and its components (clippy, rust-analyzer) are in rust-toolchain.toml.
       - name: Install Rust toolchain
-        run: rustup toolchain install stable --component rust-analyzer --component clippy --no-self-update
+        run: rustup toolchain install --no-self-update
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -19,7 +20,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Build

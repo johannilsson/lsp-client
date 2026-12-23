@@ -38,8 +38,7 @@ pub fn build_id() -> String {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-        .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
-        .unwrap_or_default()
+        .map_or_default(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
 }
 
 /// Stable, deterministic hash of a workspace path used as the session filename.
@@ -48,18 +47,19 @@ pub fn build_id() -> String {
 fn workspace_hash(path: &str) -> String {
     let mut h: u64 = 5381;
     for b in path.bytes() {
-        h = h.wrapping_mul(31).wrapping_add(b as u64);
+        h = h.wrapping_mul(31).wrapping_add(u64::from(b));
     }
     format!("{h:016x}")
 }
 
 fn sessions_dir() -> PathBuf {
-    let cache = std::env::var("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    let cache = std::env::var("XDG_CACHE_HOME").map_or_else(
+        |_| {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
             PathBuf::from(home).join(".cache")
-        });
+        },
+        PathBuf::from,
+    );
     cache.join("lsp-client").join("sessions")
 }
 
@@ -82,7 +82,7 @@ impl SessionInfo {
             workspace: v["workspace"].as_str()?.to_owned(),
             server: v["server"].as_str()?.to_owned(),
             language_id: v["language_id"].as_str().unwrap_or("").to_owned(),
-            pid: v["pid"].as_u64()? as u32,
+            pid: u32::try_from(v["pid"].as_u64()?).ok()?,
             socket: v["socket"].as_str()?.to_owned(),
             started_at: v["started_at"].as_u64().unwrap_or(0),
             initialized: v["initialized"].as_bool().unwrap_or(false),
@@ -149,8 +149,7 @@ impl SessionInfo {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .is_ok_and(|s| s.success())
     }
 }
 
@@ -158,8 +157,7 @@ pub fn unix_timestamp() -> u64 {
     use std::time::SystemTime;
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -211,6 +209,6 @@ mod tests {
 
     #[test]
     fn this_build_has_an_id() {
-        assert!(!build_id().is_empty());
+        assert_ne!(build_id(), "");
     }
 }

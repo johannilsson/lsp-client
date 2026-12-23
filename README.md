@@ -217,13 +217,7 @@ lsp-client query diagnostics src/main.rs
 
 ## Testing
 
-The integration tests run against a small fixture Rust project using rust-analyzer. Install rust-analyzer first if needed:
-
-```sh
-rustup component add rust-analyzer
-```
-
-Then run the tests:
+The integration tests run against a small fixture Rust project using rust-analyzer, which rustup installs with the toolchain that `rust-toolchain.toml` pins. Run them with:
 
 ```sh
 cargo test --test integration

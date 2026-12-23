@@ -1,8 +1,8 @@
-// Tests with servers that are not rust-analyzer or kotlin-lsp.
-//
-// lsp-client works with any language server, so behaviour added for one server
-// must not change how the others are treated. These tests use a tiny fake server
-// (tests/fixtures/fake_lsp.py, needs python3) and a server that dies at startup.
+//! Tests with servers that are not rust-analyzer or kotlin-lsp.
+//!
+//! lsp-client works with any language server, so behaviour added for one server
+//! must not change how the others are treated. These tests use a tiny fake server
+//! (`tests/fixtures/fake_lsp.py`, needs python3) and a server that dies at startup.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const BINARY: &str = env!("CARGO_BIN_EXE_lsp-client");
 
 fn python3_available() -> bool {
-    Command::new("python3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 fn fake_server() -> PathBuf {
@@ -376,8 +376,9 @@ fn a_running_server_s_stderr_is_shown_and_removed_on_stop() {
     let path = status
         .lines()
         .find_map(|l| l.strip_prefix("stderr:"))
-        .map(|p| p.trim().to_owned())
-        .unwrap_or_else(|| panic!("no stderr: line in\n{status}"));
+        .unwrap_or_else(|| panic!("no stderr: line in\n{status}"))
+        .trim()
+        .to_owned();
     let log = ws.run(&["session", "log"]);
     assert!(String::from_utf8_lossy(&log.stdout).contains("fake server says hello on stderr"), "log: {}", stderr(&log));
 

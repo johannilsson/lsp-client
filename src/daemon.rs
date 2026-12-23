@@ -31,7 +31,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -94,7 +94,7 @@ struct StatusSnapshot {
 /// Lock a mutex even if a thread panicked while holding it: the daemon's state
 /// stays usable, and one failed client must not stop the others.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Answer to a server-initiated request that no profile answered.
@@ -103,7 +103,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn server_request_result(method: &str, params: &Value) -> Value {
     match method {
         "workspace/configuration" => {
-            let n = params["items"].as_array().map_or(0, |a| a.len());
+            let n = params["items"].as_array().map_or(0, Vec::len);
             Value::Array(vec![Value::Null; n])
         }
         _ => Value::Null,
@@ -155,7 +155,8 @@ impl DaemonCore {
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let mut msg = json!({"jsonrpc":"2.0","id":id,"method":method});
+        msg["params"] = params;
         self.send_raw(&msg).map_err(|e| format!("write to server: {e}"))?;
         if self.verbose {
             eprintln!("[DAEMON] >>> {method} (id={id})");
@@ -175,7 +176,8 @@ impl DaemonCore {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
-        let msg = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let mut msg = json!({"jsonrpc":"2.0","method":method});
+        msg["params"] = params;
         self.send_raw(&msg)
     }
 
@@ -212,7 +214,7 @@ impl DaemonCore {
                 if self.verbose {
                     let v = &msg["params"]["value"];
                     let text = v["title"].as_str().or_else(|| v["message"].as_str()).unwrap_or("");
-                    let pct = v["percentage"].as_u64().map(|p| format!(" {p}%")).unwrap_or_default();
+                    let pct = v["percentage"].as_u64().map_or_default(|p| format!(" {p}%"));
                     eprintln!(
                         "[DAEMON] $/progress {kind}{pct} {text} (pending: {})",
                         self.pending_progress.len()
@@ -337,9 +339,8 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
     let mut writer = stream;
 
     loop {
-        let msg = match reader.read_message() {
-            Ok(m) => m,
-            Err(_) => return, // client disconnected
+        let Ok(msg) = reader.read_message() else {
+            return; // client disconnected
         };
         shared.touch();
 
@@ -409,8 +410,7 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
                 // respond so the caller knows it's safe to query.
                 let max_wait = msg["params"]["timeoutMs"]
                     .as_u64()
-                    .map(Duration::from_millis)
-                    .unwrap_or(Duration::from_secs(300));
+                    .map_or(Duration::from_secs(300), Duration::from_millis);
                 let mut core = lock(&shared.core);
                 let idle = core.wait_for_idle(max_wait, true);
                 let result = json!({
@@ -458,13 +458,10 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
                 }
                 let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let response = loop {
-                    let server_msg = match core.server_rx.recv() {
-                        Ok(m) => m,
-                        Err(_) => {
-                            // server reader thread died
-                            shared.server_gone();
-                            return;
-                        }
+                    let Ok(server_msg) = core.server_rx.recv() else {
+                        // server reader thread died
+                        shared.server_gone();
+                        return;
                     };
 
                     // Server-initiated messages are acked/tracked internally,
@@ -537,7 +534,7 @@ fn copy_capped(mut from: impl Read, path: &std::path::Path, cap: u64) {
         };
         let Some(f) = file.as_mut() else { continue };
         if written + n as u64 > cap {
-            let restarted = f.set_len(0).and_then(|_| f.seek(SeekFrom::Start(0))).and_then(|_| f.write_all(DROPPED));
+            let restarted = f.set_len(0).and_then(|()| f.seek(SeekFrom::Start(0))).and_then(|_| f.write_all(DROPPED));
             if restarted.is_err() {
                 file = None;
                 continue;
@@ -576,9 +573,8 @@ pub fn run_daemon(
 ) -> Result<()> {
     // ---- Spawn the LSP server child process ---------------------------------
 
-    let canonical_root = std::fs::canonicalize(workspace)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| workspace.to_owned());
+    let canonical_root =
+        std::fs::canonicalize(workspace).map_or_else(|_| workspace.to_owned(), |p| p.to_string_lossy().into_owned());
 
     // With --verbose the server's stderr goes to the terminal, as before.
     // Otherwise it goes to a file next to the session file, so a startup error
@@ -607,8 +603,8 @@ pub fn run_daemon(
         std::thread::spawn(move || copy_capped(server_stderr, &path, STDERR_CAP));
     }
 
-    let server_stdin = child.stdin.take().unwrap();
-    let server_stdout = child.stdout.take().unwrap();
+    let server_stdin = child.stdin.take().expect("spawned with stdin piped");
+    let server_stdout = child.stdout.take().expect("spawned with stdout piped");
 
     // ---- Reader thread: server stdout → channel -----------------------------
 
@@ -632,7 +628,7 @@ pub fn run_daemon(
         profile: servers::generic(),
         facts: ServerFacts::default(),
         early: Some(Vec::new()),
-        build_tool: options.build_tool.clone(),
+        build_tool: options.build_tool,
         status: Arc::new(Mutex::new(StatusSnapshot::default())),
     };
 
@@ -641,8 +637,7 @@ pub fn run_daemon(
     let root_uri = format!("file://{canonical_root}");
     let basename = std::path::Path::new(&canonical_root)
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().to_string());
 
     if verbose {
         eprintln!("[DAEMON] initialising {server_bin} for {canonical_root}");
@@ -691,8 +686,8 @@ pub fn run_daemon(
             },
             "workspaceFolders": [{"uri": root_uri, "name": basename}],
     });
-    if let Some(opts) = &options.initialization_options {
-        init_params["initializationOptions"] = opts.clone();
+    if let Some(opts) = options.initialization_options {
+        init_params["initializationOptions"] = opts;
     }
     let init_resp = core.request("initialize", init_params)?;
 
@@ -738,8 +733,7 @@ pub fn run_daemon(
     info.save()?;
 
     eprintln!(
-        "[DAEMON] ready — listening on {socket_path} (idle timeout: {}s)",
-        idle_secs
+        "[DAEMON] ready — listening on {socket_path} (idle timeout: {idle_secs}s)"
     );
 
     // ---- Main accept loop ---------------------------------------------------
@@ -871,7 +865,7 @@ mod tests {
         let mut core = core_for_test();
         // Sent while `initialize` is still being answered: nobody knows the server yet.
         core.observe(&failed_import());
-        assert!(core.facts.import.failures.is_empty());
+        assert_eq!(core.facts.import.failures, [""; 0]);
         core.use_profile(servers::by_name("kotlin-lsp").unwrap());
         assert_eq!(core.facts.import.failures.len(), 1);
         assert!(core.early.is_none());
@@ -926,10 +920,10 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("--build-tool maven was not used"), "{}", notes[0]);
         core.facts.build_tool_asked = true;
-        assert!(core.notes().is_empty());
+        assert_eq!(core.notes(), [""; 0]);
         core.build_tool = None;
         core.facts.build_tool_asked = false;
-        assert!(core.notes().is_empty());
+        assert_eq!(core.notes(), [""; 0]);
     }
 
     #[test]

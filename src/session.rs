@@ -124,12 +124,12 @@ impl LspSession {
         let id = self.next_id;
         self.next_id += 1;
 
-        let msg = json!({
+        let mut msg = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
-            "params": params,
         });
+        msg["params"] = params;
 
         if self.verbose {
             eprintln!("[DEBUG] >>> {method} (id={id})");
@@ -173,11 +173,11 @@ impl LspSession {
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        let msg = json!({
+        let mut msg = json!({
             "jsonrpc": "2.0",
             "method": method,
-            "params": params,
         });
+        msg["params"] = params;
         self.transport.send_raw(&msg.to_string())
     }
 
@@ -198,7 +198,7 @@ impl LspSession {
 
     pub fn initialize(&mut self, root: &str) -> Result<Value> {
         let root_uri = file_uri(root);
-        let basename = Path::new(root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let basename = Path::new(root).file_name().map_or_default(|n| n.to_string_lossy().to_string());
         let mut params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
@@ -335,7 +335,7 @@ impl LspSession {
         self.transport.set_read_timeout(Some(max_wait + Duration::from_secs(10)));
         let resp = self.request(
             "lsp-client/waitIdle",
-            json!({"timeoutMs": max_wait.as_millis() as u64}),
+            json!({"timeoutMs": u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX)}),
         )?;
         let result = &resp["result"];
         // Older daemons answer with a bare string.

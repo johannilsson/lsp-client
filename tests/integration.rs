@@ -1,10 +1,10 @@
-// Integration tests for lsp-client using rust-analyzer on a small fixture project.
-//
-// Run with:
-//   cargo test --test integration
-//
-// One daemon is started per test run and shared by the tests, which may run
-// in parallel: the daemon serves each connection on its own thread.
+//! Integration tests for lsp-client using rust-analyzer on a small fixture project.
+//!
+//! Run with:
+//!   cargo test --test integration
+//!
+//! One daemon is started per test run and shared by the tests, which may run
+//! in parallel: the daemon serves each connection on its own thread.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

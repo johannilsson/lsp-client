@@ -11,3 +11,18 @@ toml = "1.1"
 
 [dev-dependencies]
 serde_json = "1"
+
+# CI runs clippy with `-D warnings`, so each of these stays fixed once it is.
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# The whole pedantic group, so a lint is on unless it is allowed here, with why.
+pedantic = { level = "warn", priority = -1 }
+# Arms that do the same for different reasons read better kept apart.
+match_same_arms = "allow"
+# The daemon's start-up, its message loop and the command dispatch are each one long
+# function on purpose: their steps share many values.
+too_many_lines = "allow"

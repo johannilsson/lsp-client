@@ -1,3 +1,6 @@
+//! `lsp-client`: a command line that asks language servers questions, through a
+//! daemon that keeps a server running per workspace.
+
 mod config;
 mod daemon;
 mod format;
@@ -9,7 +12,12 @@ mod session_file;
 mod transport;
 
 use clap::{Parser, Subcommand};
-use format::*;
+use std::fmt::Write as _;
+use format::{
+    diagnostic_items, format_calls, format_capabilities, format_code_actions, format_completion, format_context,
+    format_definition, format_diagnostics, format_hover, format_inlay_hints, format_locations, format_references,
+    format_rename, format_semantic_tokens, format_signature_help, format_symbols, format_workspace_symbols,
+};
 use session::{DaemonStatus, IdleResult, LspSession, WaitOutcome};
 use session_file::{unix_timestamp, SessionInfo};
 use transport::Transport;
@@ -22,6 +30,7 @@ use transport::Transport;
 /// auto-connect without any extra flags.
 #[derive(Parser)]
 #[command(name = "lsp-client", version)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a flag of its own on the command line")]
 struct Cli {
     /// LSP server host (TCP mode)
     #[arg(long, default_value = "127.0.0.1", global = true)]
@@ -356,15 +365,14 @@ struct EffectiveConfig {
 }
 
 fn build_effective_config(cli: &Cli) -> EffectiveConfig {
-    let cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+    let cwd = std::env::current_dir().expect("the current directory can be read").to_string_lossy().into_owned();
     let search_start = cli.root.as_deref().unwrap_or(&cwd);
 
     let (config_dir, file_config) = config::find_config(search_start)
-        .map(|(path, cfg)| {
-            let dir = path.parent().unwrap().to_string_lossy().into_owned();
+        .map_or((None, config::FileConfig::default()), |(path, cfg)| {
+            let dir = path.parent().expect("`find_config` joins a file name to a directory").to_string_lossy().into_owned();
             (Some(dir), cfg)
-        })
-        .unwrap_or((None, config::FileConfig::default()));
+        });
 
     // CLI > config file `root` field > directory containing config file > CWD
     let root = cli
@@ -627,18 +635,16 @@ fn main() {
                         path.exists().then(|| path.to_string_lossy().into_owned())
                     })
                 });
-                match log {
-                    Some(path) => match tail_lines(&path, *lines) {
-                        Ok(text) => print!("{text}"),
-                        Err(e) => {
-                            eprintln!("Cannot read the server log {path}: {e}");
-                            std::process::exit(1);
-                        }
-                    },
-                    None => {
-                        eprintln!(
-                            "No server log known for {root}: no daemon is running, and no server output was kept."
-                        );
+                let Some(path) = log else {
+                    eprintln!(
+                        "No server log known for {root}: no daemon is running, and no server output was kept."
+                    );
+                    std::process::exit(1);
+                };
+                match tail_lines(&path, *lines) {
+                    Ok(text) => print!("{text}"),
+                    Err(e) => {
+                        eprintln!("Cannot read the server log {path}: {e}");
                         std::process::exit(1);
                     }
                 }
@@ -667,7 +673,7 @@ fn main() {
         && !cli.tcp
         && (cli.daemon
             || cli.stdio
-            || session_info.as_ref().map(|i| i.is_alive()).unwrap_or(false)
+            || session_info.as_ref().is_some_and(SessionInfo::is_alive)
             || effective.server.is_some());
 
     if use_daemon
@@ -883,7 +889,7 @@ fn main() {
                     let abs = abs_path(file);
                     let resp = session.references(&abs, line - 1, col - 1)?;
                     let is_empty =
-                        resp["result"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+                        resp["result"].as_array().is_none_or(Vec::is_empty);
                     // If empty and we know the server was still indexing, signal that
                     // rather than silently returning nothing.
                     if is_empty
@@ -913,7 +919,7 @@ fn main() {
                     let mut resp = session.workspace_symbols(query)?;
                     for _ in 0..*retries {
                         let is_empty =
-                            resp["result"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+                            resp["result"].as_array().is_none_or(Vec::is_empty);
                         if !is_empty {
                             break;
                         }
@@ -924,19 +930,19 @@ fn main() {
                         resp = session.workspace_symbols(query)?;
                     }
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
-                        println!("{}", format_workspace_symbols(&resp, &*profile))
+                        println!("{}", format_workspace_symbols(&resp, &*profile));
                     }
                 }
                 QueryCommand::Diagnostics { file, all } => {
                     let abs = abs_path(file);
                     let resp = session.diagnostics(&abs)?;
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
                         let source = std::fs::read_to_string(&abs).ok();
-                        println!("{}", format_diagnostics(&resp, source.as_deref(), *all, &*profile))
+                        println!("{}", format_diagnostics(&resp, source.as_deref(), *all, &*profile));
                     }
                     // What a known error means with this server (kotlin-lsp: missing
                     // generated sources). On stderr, so the answer is unchanged.
@@ -953,18 +959,18 @@ fn main() {
                     let abs = abs_path(file);
                     let resp = session.signature_help(&abs, line - 1, col - 1)?;
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
-                        println!("{}", format_signature_help(&resp))
+                        println!("{}", format_signature_help(&resp));
                     }
                 }
                 QueryCommand::CodeAction { file, line, col } => {
                     let abs = abs_path(file);
                     let resp = session.code_action(&abs, line - 1, col - 1)?;
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
-                        println!("{}", format_code_actions(&resp))
+                        println!("{}", format_code_actions(&resp));
                     }
                 }
                 QueryCommand::Rename { file, line, col, new_name } => {
@@ -976,7 +982,7 @@ fn main() {
                     let abs = abs_path(file);
                     let resp = session.semantic_tokens(&abs)?;
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
                         // The token legend is in the server's capabilities.  In daemon
                         // mode `initialize` was skipped above, so ask the daemon for
@@ -986,21 +992,22 @@ fn main() {
                         } else {
                             init_resp["result"]["capabilities"].clone()
                         };
-                        println!("{}", format_semantic_tokens(&resp, &caps))
+                        println!("{}", format_semantic_tokens(&resp, &caps));
                     }
                 }
                 QueryCommand::InlayHints { file, start_line, end_line } => {
                     let abs = abs_path(file);
                     let end = end_line.unwrap_or_else(|| {
                         std::fs::read_to_string(&abs)
-                            .map(|s| s.lines().count() as u32)
+                            .ok()
+                            .and_then(|s| u32::try_from(s.lines().count()).ok())
                             .unwrap_or(u32::MAX / 2)
                     });
                     let resp = session.inlay_hints(&abs, start_line - 1, end)?;
                     if cli.json {
-                        print_json(&resp)
+                        print_json(&resp);
                     } else {
-                        println!("{}", format_inlay_hints(&resp))
+                        println!("{}", format_inlay_hints(&resp));
                     }
                 }
                 QueryCommand::Context { file, line, col } => {
@@ -1027,9 +1034,9 @@ fn main() {
             Command::Capabilities => {
                 let caps = &init_resp["result"]["capabilities"];
                 if cli.json {
-                    print_json(&init_resp)
+                    print_json(&init_resp);
                 } else {
-                    println!("{}", format_capabilities(caps))
+                    println!("{}", format_capabilities(caps));
                 }
             }
             Command::Session { .. } => unreachable!(),
@@ -1179,7 +1186,7 @@ fn start_daemon(
         .max(std::time::Duration::from_secs(30));
     let deadline = std::time::Instant::now() + max_wait;
     loop {
-        if SessionInfo::load(root).map(|i| i.initialized).unwrap_or(false) {
+        if SessionInfo::load(root).is_some_and(|i| i.initialized) {
             return Ok(());
         }
         // A daemon that has exited (typically because the language server failed to
@@ -1195,11 +1202,12 @@ fn start_daemon(
             if let Ok(text) = tail_lines(&stderr.to_string_lossy(), 20)
                 && !text.trim().is_empty()
             {
-                msg.push_str(&format!(
+                let _ = write!(
+                    msg,
                     "\nThe server's last output (all of it: `lsp-client session log`, or {}):\n{}",
                     stderr.display(),
                     text.trim_end()
-                ));
+                );
             }
             return Err(msg.into());
         }
@@ -1249,7 +1257,7 @@ fn tail_lines(path: &str, n: usize) -> std::io::Result<String> {
         lines.remove(0);
     }
     let start = lines.len().saturating_sub(n);
-    Ok(lines[start..].iter().map(|l| format!("{l}\n")).collect())
+    Ok(lines[start..].iter().flat_map(|l| [l, "\n"]).collect())
 }
 
 /// Ask the daemon at `socket` for its project import state, waiting a few
@@ -1336,9 +1344,7 @@ fn send_stop_to_daemon(_: &str, _: bool) -> Result<(), Box<dyn std::error::Error
 // ---------------------------------------------------------------------------
 
 fn abs_path(file: &str) -> String {
-    std::fs::canonicalize(file)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| file.to_owned())
+    std::fs::canonicalize(file).map_or_else(|_| file.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
 fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
@@ -1375,7 +1381,7 @@ fn print_json(resp: &serde_json::Value) {
         "result": resp.get("result"),
         "error":  resp.get("error"),
     });
-    println!("{}", out);
+    println!("{out}");
 }
 
 #[cfg(test)]
@@ -1391,7 +1397,10 @@ mod tests {
         assert_eq!(tail_lines(p, 10).unwrap(), "one\ntwo\nthree\nfour\n");
         assert_eq!(tail_lines(p, 0).unwrap(), "");
         // A file bigger than the read window: the cut-off first line is dropped.
-        let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+        let big = (0..40_000).fold(String::new(), |mut big, i| {
+            let _ = writeln!(big, "line {i}");
+            big
+        });
         std::fs::write(&path, &big).unwrap();
         assert_eq!(tail_lines(p, 2).unwrap(), "line 39998\nline 39999\n");
         let _ = std::fs::remove_file(&path);

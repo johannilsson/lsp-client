@@ -1,12 +1,12 @@
-// Integration tests against kotlin-lsp, for project-import handling.
-//
-// They need `kotlin-lsp` on PATH (and, for the Gradle case, network access to
-// resolve the Kotlin plugin), and are skipped with a note when it is missing.
-// Run with:
-//   cargo test --test kotlin_lsp -- --nocapture
-//
-// Each test builds a tiny project in a fresh temp directory, so kotlin-lsp
-// always does a first import (it remembers the model per path).
+//! Integration tests against kotlin-lsp, for project-import handling.
+//!
+//! They need `kotlin-lsp` on PATH (and, for the Gradle case, network access to
+//! resolve the Kotlin plugin), and are skipped with a note when it is missing.
+//! Run with:
+//!   `cargo test --test kotlin_lsp -- --nocapture`
+//!
+//! Each test builds a tiny project in a fresh temp directory, so kotlin-lsp
+//! always does a first import (it remembers the model per path).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,8 +17,7 @@ fn kotlin_lsp_available() -> bool {
     Command::new("kotlin-lsp")
         .arg("--version")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|o| o.status.success())
 }
 
 /// A project directory that stops its daemon and deletes itself on drop.
@@ -144,7 +143,7 @@ fn initialization_options_reach_the_server() {
     let out = p.run(&["session", "start", "--wait"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     // kotlin-lsp creates the directory it was told to use.
-    let entries = std::fs::read_dir(&index).map(|d| d.count()).unwrap_or(0);
+    let entries = std::fs::read_dir(&index).map_or(0, Iterator::count);
     assert!(entries > 0, "expected the server to use {}", index.display());
 }
 
@@ -163,15 +162,14 @@ fn failed_import_names_the_server_log_and_session_log_shows_it() {
     let log = err
         .split("server log: ")
         .nth(1)
-        .map(|rest| rest.lines().next().unwrap_or("").trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|rest| rest.lines().next().unwrap_or("").trim().to_string());
     assert!(log.starts_with('/') && std::path::Path::new(&log).exists(), "no usable log path in: {err}");
     // `session status` shows the same file, and `session log` prints the end of it.
     let status = p.run(&["session", "status"]);
     assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("server log:  {log}")));
     let tail = p.run(&["session", "log", "-n", "5"]);
     assert_eq!(tail.status.code(), Some(0), "stderr: {}", stderr(&tail));
-    assert!(!tail.stdout.is_empty());
+    assert_ne!(tail.stdout, b"");
 }
 
 #[test]

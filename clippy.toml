@@ -1,0 +1,2 @@
+# Names that are not code, so `doc_markdown` should not ask for backticks.
+doc-valid-idents = ["JetBrains", "IntelliJ", ".."]

@@ -10,6 +10,7 @@
 //! this profile is in use.
 
 use super::{ServerFacts, ServerProfile};
+use crate::format::as_index;
 use serde_json::Value;
 
 /// True if `serverInfo.name` from `initialize` is kotlin-lsp's
@@ -59,7 +60,7 @@ impl ServerProfile for KotlinLsp {
                     facts.import.expected = true;
                 }
                 if let Some(blocked) = msg["params"]["blockedFolders"].as_array() {
-                    self.blocked = blocked.clone();
+                    self.blocked.clone_from(blocked);
                 }
             }
             // "The import is at <phase>, and this is how each folder went."
@@ -121,8 +122,8 @@ impl ServerProfile for KotlinLsp {
             let place = match serde_json::from_str::<Value>(&percent_decode(args)) {
                 Ok(Value::Array(a)) => match (
                     a.first().and_then(|v| v.as_str()),
-                    a.get(1).and_then(|v| v.as_u64()),
-                    a.get(2).and_then(|v| v.as_u64()),
+                    a.get(1).and_then(Value::as_u64),
+                    a.get(2).and_then(Value::as_u64),
                 ) {
                     (Some(uri), Some(line), Some(col)) => {
                         Some(format!(" ({}:{}:{})", uri.strip_prefix("file://").unwrap_or(uri), line + 1, col + 1))
@@ -133,7 +134,7 @@ impl ServerProfile for KotlinLsp {
             };
             let Some(place) = place else {
                 // Not the shape we know: leave it for the generic clean-up.
-                out.push_str(&rest[..close + 1]);
+                out.push_str(&rest[..=close]);
                 rest = &rest[close + 1..];
                 continue;
             };
@@ -154,7 +155,7 @@ impl ServerProfile for KotlinLsp {
         !(uri.starts_with("jar:") && uri.contains("/build/intermediates/"))
     }
 
-    /// Compose names UI functions in UpperCase on purpose, and Android Studio does
+    /// Compose names UI functions in `UpperCase` on purpose, and Android Studio does
     /// not report it, but the server warns `Function name 'Foo' should start with a
     /// lowercase letter` (inspection `FunctionName`) for every one. Leave out those
     /// on `@Composable` functions; every other diagnostic is kept.
@@ -162,14 +163,12 @@ impl ServerProfile for KotlinLsp {
         if diagnostic["code"].as_str() != Some("FunctionName") {
             return true;
         }
-        let (Some(source), Some(line), Some(col)) = (
-            source,
-            diagnostic["range"]["start"]["line"].as_u64(),
-            diagnostic["range"]["start"]["character"].as_u64(),
-        ) else {
+        let start = &diagnostic["range"]["start"];
+        let (Some(source), Some(line), Some(col)) = (source, as_index(&start["line"]), as_index(&start["character"]))
+        else {
             return true;
         };
-        !is_composable_declaration(source, line as usize, col as usize)
+        !is_composable_declaration(source, line, col)
     }
 
     /// kotlin-lsp does not run the build, so sources the build generates
@@ -262,11 +261,11 @@ fn log_message(line: &str) -> &str {
 /// `Compose Preview failed for ':app' (variant 'release'): …` (#21) or a Gradle
 /// `What went wrong` / build script error. `None` if no line looks like a cause.
 fn failure_cause(log: &str) -> Option<String> {
+    const CAUSES: &[&str] = &["failed for", "What went wrong", "Could not ", "Exception:", "e: file:", "error:"];
     let lines: Vec<&str> = log.lines().collect();
     let is_marker = |l: &str| l.contains("Unable to import") || l.contains("Gradle sync failed");
     let end = lines.iter().rposition(|l| is_marker(l))?;
     let start = lines[..end].iter().rposition(|l| l.contains("Importing with")).map_or(0, |i| i + 1);
-    const CAUSES: &[&str] = &["failed for", "What went wrong", "Could not ", "Exception:", "e: file:", "error:"];
     lines[start..end]
         .iter()
         .map(|l| log_message(l))
@@ -356,7 +355,7 @@ fn describe_import_problem(
             Some(log) => format!("server log: {log}"),
             None => "see the server log (--verbose prints its path)".to_string(),
         };
-        let cause = cause.map(|c| format!(" (cause, from the server log: {c})")).unwrap_or_default();
+        let cause = cause.map_or_default(|c| format!(" (cause, from the server log: {c})"));
         return format!("project import failed for {path}: {message}{cause}. Results will be incomplete; {log}");
     }
     let why = match message {
@@ -688,7 +687,7 @@ mod tests {
         let notes = kt.diagnostics_notes(&[&k2, &k1, &other]);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("`BuildConfig` and `R` are generated"), "{}", notes[0]);
-        assert!(kt.diagnostics_notes(&[&other]).is_empty());
-        assert!(servers::generic().diagnostics_notes(&[&k2]).is_empty());
+        assert_eq!(kt.diagnostics_notes(&[&other]), [""; 0]);
+        assert_eq!(servers::generic().diagnostics_notes(&[&k2]), [""; 0]);
     }
 }

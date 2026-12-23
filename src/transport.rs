@@ -180,7 +180,7 @@ impl Transport {
                     std::thread::sleep(Duration::from_secs(2));
                     match TcpStream::connect((host, port)) {
                         Ok(stream) => return Self::from_tcp(stream),
-                        Err(_) if Instant::now() < deadline => continue,
+                        Err(_) if Instant::now() < deadline => {}
                         Err(_) => {
                             return Err(format!(
                                 "{bin} did not become ready on {host}:{port} within 30s"
@@ -222,8 +222,8 @@ impl Transport {
                 }
             })?;
 
-        let stdin: ChildStdin = child.stdin.take().unwrap();
-        let stdout: ChildStdout = child.stdout.take().unwrap();
+        let stdin: ChildStdin = child.stdin.take().expect("spawned with stdin piped");
+        let stdout: ChildStdout = child.stdout.take().expect("spawned with stdout piped");
 
         Ok(Self {
             reader: MessageReader::new(stdout),
@@ -260,10 +260,10 @@ impl Transport {
         }
     }
 
-    /// Returns true if this transport should trigger wait_for_idle (TCP mode only).
+    /// Returns true if this transport should trigger `wait_for_idle` (TCP mode only).
     /// Unix socket connections skip client-side idle detection; the daemon handles it.
     pub fn supports_timeout(&self) -> bool {
-        self.timeout_ctrl.as_ref().map(|c| c.is_tcp()).unwrap_or(false)
+        self.timeout_ctrl.as_ref().is_some_and(TimeoutCtrl::is_tcp)
     }
 
     pub fn send_raw(&mut self, body: &str) -> Result<()> {
