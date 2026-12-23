@@ -24,7 +24,7 @@ use protocol::canonical;
 use serde_json::{Value, json};
 use servers::ImportState;
 use session::{CallDirection, IdleResult, LspSession, Place, WaitOutcome};
-use session_file::{SessionInfo, unix_timestamp};
+use session_file::{Ready, SessionInfo, Stage, unix_timestamp};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::exit;
@@ -523,11 +523,25 @@ fn required<'a>(value: Option<&'a String>, name: &str) -> &'a str {
 // ---------------------------------------------------------------------------
 
 fn session_start(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) {
-    if let Err(e) = start_daemon(effective, verbosity, idle_timeout) {
+    let root = &effective.root;
+    // One daemon per workspace: one that runs, or is still starting, is used rather
+    // than started again next to it.
+    let started = match SessionInfo::load(root).filter(SessionInfo::is_alive) {
+        Some(SessionInfo { pid, stage: Stage::Ready(_), .. }) => {
+            eprintln!("lsp-client daemon already running for {root} (PID {pid})");
+            return;
+        }
+        Some(SessionInfo { pid, stage: Stage::Starting, .. }) => {
+            eprintln!("lsp-client daemon is already starting for {root} (PID {pid}); waiting for it");
+            wait_for_starting_daemon(root, effective.timeout).map(|_| ())
+        }
+        None => start_daemon(effective, verbosity, idle_timeout),
+    };
+    if let Err(e) = started {
         eprintln!("Error: {e}");
         exit(1);
     }
-    eprintln!("lsp-client daemon started for {}", effective.root);
+    eprintln!("lsp-client daemon started for {root}");
 }
 
 /// `session start --wait`: the daemon keeps running however this ends; the exit code
@@ -537,10 +551,13 @@ fn session_start_wait(effective: &EffectiveConfig, verbosity: Verbosity, wait_fi
     let Some(info) = SessionInfo::load(root) else {
         return; // it has stopped already
     };
+    let Some(ready) = info.ready() else {
+        return; // it has stopped already, and another one is starting
+    };
     // Starting a daemon requires a language ID, so there is one.
     let language_id = effective.language_id.as_ref().or(info.language_id.as_ref());
     let open_first = wait_file.map(|file| OpenFirst { file, language_id: required(language_id, "--language-id") });
-    let outcome = wait_for_daemon_ready(&info.socket, open_first, verbosity, effective.timeout).unwrap_or_else(|e| {
+    let outcome = wait_for_daemon_ready(&ready.socket, open_first, verbosity, effective.timeout).unwrap_or_else(|e| {
         eprintln!("Warning: wait-for-idle failed: {e}");
         exit(2);
     });
@@ -562,13 +579,17 @@ fn exit_if_import_failed(outcome: &WaitOutcome) {
 
 fn session_status(root: &str, output: Output) {
     match SessionInfo::load(root) {
-        Some(info) if info.is_alive() => print_running(&info, output),
+        Some(info) if info.is_alive() => match &info.stage {
+            Stage::Starting => print_starting(&info, output),
+            Stage::Ready(ready) => print_running(&info, ready, output),
+        },
         Some(info) => {
+            let server_log = info.ready().and_then(|r| r.server_log.as_ref());
             match output {
-                Output::Json => println!("{}", json!({"status": "dead", "server_log": info.server_log})),
+                Output::Json => println!("{}", json!({"status": "dead", "server_log": server_log})),
                 Output::Text => {
                     eprintln!("status:      dead (stale session)");
-                    if let Some(log) = &info.server_log {
+                    if let Some(log) = server_log {
                         eprintln!("server log:  {log}");
                     }
                 }
@@ -585,25 +606,67 @@ fn session_status(root: &str, output: Output) {
     }
 }
 
-/// The status of a running daemon.
-fn print_running(info: &SessionInfo, output: Output) {
-    let uptime = format_uptime(unix_timestamp().saturating_sub(info.started_at));
-    let import = fetch_import_state(&info.socket);
+/// The status of a daemon whose server has not answered `initialize` yet.
+fn print_starting(info: &SessionInfo, output: Output) {
+    let uptime = uptime(info);
+    if output == Output::Json {
+        println!(
+            "{}",
+            json!({
+                "status":      "starting",
+                "pid":         info.pid,
+                "server_pid":  info.server_pid,
+                "server":      info.server,
+                "language_id": info.language_id,
+                "workspace":   info.workspace,
+                "uptime":      uptime,
+                "server_stderr": info.server_stderr,
+                "version":     info.version,
+                "build":       info.build,
+            })
+        );
+        return;
+    }
+    println!("status:      starting (the server has not answered initialize yet)");
+    println!("pid:         {}", info.pid);
+    if let Some(server) = info.server_pid {
+        println!("server pid:  {server}");
+    }
+    println!("server:      {}", info.server);
+    println!("language_id: {}", language_id_or_unknown(info));
+    println!("uptime:      {uptime}");
+    if let Some(stderr) = &info.server_stderr {
+        println!("stderr:      {stderr}");
+    }
+}
+
+fn uptime(info: &SessionInfo) -> String {
+    format_uptime(unix_timestamp().saturating_sub(info.started_at))
+}
+
+fn language_id_or_unknown(info: &SessionInfo) -> &str {
+    info.language_id.as_deref().unwrap_or("unknown")
+}
+
+/// The status of a daemon that serves clients.
+fn print_running(info: &SessionInfo, ready: &Ready, output: Output) {
+    let uptime = uptime(info);
+    let import = fetch_import_state(&ready.socket);
     if output == Output::Json {
         println!(
             "{}",
             json!({
                 "status":      "running",
                 "pid":         info.pid,
-                "socket":      info.socket,
+                "socket":      ready.socket,
                 "server":      info.server,
                 "language_id": info.language_id,
                 "workspace":   info.workspace,
                 "uptime":      uptime,
-                "server_log":  info.server_log,
+                "server_log":  ready.server_log,
                 "server_stderr": info.server_stderr,
                 "import":      import.as_ref().map(ImportState::to_json),
-                "profile":     info.profile,
+                "profile":     ready.profile,
                 "version":     info.version,
                 "build":       info.build,
             })
@@ -612,18 +675,18 @@ fn print_running(info: &SessionInfo, output: Output) {
     }
     println!("status:      running");
     println!("pid:         {}", info.pid);
-    println!("socket:      {}", info.socket);
+    println!("socket:      {}", ready.socket);
     println!("server:      {}", info.server);
-    println!("language_id: {}", info.language_id.as_deref().unwrap_or("unknown"));
+    println!("language_id: {}", language_id_or_unknown(info));
     println!("uptime:      {uptime}");
-    if let Some(profile) = &info.profile {
+    if let Some(profile) = &ready.profile {
         println!("profile:     {profile}");
     }
     println!("version:     {}", info.version.as_deref().unwrap_or("unknown (older than this feature)"));
     if let Some(w) = info.version_mismatch_warning() {
         eprintln!("{w}");
     }
-    if let Some(log) = &info.server_log {
+    if let Some(log) = &ready.server_log {
         println!("server log:  {log}");
     } else if let Some(stderr) = &info.server_stderr {
         println!("stderr:      {stderr}");
@@ -644,18 +707,29 @@ fn print_running(info: &SessionInfo, output: Output) {
 fn session_stop(root: &str, verbosity: Verbosity) {
     match SessionInfo::load(root) {
         Some(info) if info.is_alive() => {
-            eprintln!("Stopping lsp-client daemon (PID {})...", info.pid);
-            // Ask the daemon to stop cleanly via its control message.
-            // Fall back to SIGTERM if we can't connect.
-            if send_stop_to_daemon(&info.socket, verbosity).is_err() {
-                let _ = std::process::Command::new("kill").arg(info.pid.to_string()).status();
+            match &info.stage {
+                // There is no socket to ask it on: stop the server (the daemon then
+                // fails its start and cleans up) and the daemon itself.
+                Stage::Starting => {
+                    eprintln!("Stopping lsp-client daemon (PID {}), which is still starting...", info.pid);
+                    if let Some(server) = info.server_pid {
+                        kill_process(server);
+                    }
+                    kill_process(info.pid);
+                    wait_while(Duration::from_secs(10), || info.is_alive());
+                }
+                // Ask the daemon to stop cleanly via its control message.
+                // Fall back to SIGTERM if we can't connect.
+                Stage::Ready(ready) => {
+                    eprintln!("Stopping lsp-client daemon (PID {})...", info.pid);
+                    if send_stop_to_daemon(&ready.socket, verbosity).is_err() {
+                        kill_process(info.pid);
+                    }
+                    // The daemon removes its session file when it has stopped.
+                    wait_while(Duration::from_secs(10), || session_file::session_path(root).exists());
+                }
             }
-            // Wait for session file to disappear (daemon cleaned up).
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while session_file::session_path(root).exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            // If still there, remove it ourselves.
+            // If the file is still there, remove it ourselves.
             SessionInfo::delete(root);
             eprintln!("Done.");
         }
@@ -667,10 +741,27 @@ fn session_stop(root: &str, verbosity: Verbosity) {
     }
 }
 
+/// Send SIGTERM to `pid`; it is fine if the process is already gone.
+fn kill_process(pid: u32) {
+    use std::process::Stdio;
+    let _ = std::process::Command::new("kill").arg(pid.to_string()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Wait for `condition` to end, but no longer than `max_wait`.
+fn wait_while(max_wait: Duration, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + max_wait;
+    while condition() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// The server's own log if it announced one; else its stderr, which the daemon keeps
 /// after the server died, even once the daemon is gone.
 fn server_log_path(root: &str) -> Option<PathBuf> {
-    let announced = SessionInfo::load(root).and_then(|info| info.server_log.or(info.server_stderr));
+    let announced = SessionInfo::load(root).and_then(|info| {
+        let server_log = info.ready().and_then(|r| r.server_log.clone());
+        server_log.or(info.server_stderr)
+    });
     announced.map(PathBuf::from).or_else(|| Some(session_file::stderr_path(root)).filter(|path| path.exists()))
 }
 
@@ -707,6 +798,14 @@ fn daemon_run(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u
         eprintln!("daemon error: {e}");
         // For `session start`, which does not see this stderr without --verbose.
         let _ = std::fs::write(session_file::startup_error_path(&effective.root), e.to_string());
+        // A start that failed leaves neither its "starting" session file nor its
+        // server behind (the server may not exit by itself).
+        if let Some(info) = SessionInfo::load(&effective.root).filter(|i| i.pid == std::process::id()) {
+            if let Some(server) = info.server_pid {
+                kill_process(server);
+            }
+            SessionInfo::delete(&effective.root);
+        }
         exit(1);
     }
 }
@@ -1025,10 +1124,19 @@ fn connect_or_start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, id
     // Try an existing live session first.
     if let Some(info) = SessionInfo::load(root) {
         if info.is_alive() {
+            let ready = match info.stage {
+                Stage::Ready(ready) => ready,
+                Stage::Starting => {
+                    if verbosity.is_verbose() {
+                        eprintln!("[DEBUG] waiting for the daemon that is starting (PID {})", info.pid);
+                    }
+                    wait_for_starting_daemon(root, effective.timeout)?
+                }
+            };
             if verbosity.is_verbose() {
-                eprintln!("[DEBUG] connecting to daemon at {}", info.socket);
+                eprintln!("[DEBUG] connecting to daemon at {}", ready.socket);
             }
-            return Transport::unix_socket(&info.socket);
+            return Transport::unix_socket(&ready.socket);
         }
         // Stale entry — clean up and fall through to auto-start.
         if verbosity.is_verbose() {
@@ -1043,8 +1151,8 @@ fn connect_or_start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, id
     }
     start_daemon(effective, verbosity, idle_timeout).map_err(|e| format!("failed to start daemon: {e}"))?;
 
-    match SessionInfo::load(root) {
-        Some(info) => Transport::unix_socket(&info.socket),
+    match SessionInfo::load(root).as_ref().and_then(SessionInfo::ready) {
+        Some(ready) => Transport::unix_socket(&ready.socket),
         None => Err("daemon started but session file not found".into()),
     }
 }
@@ -1053,6 +1161,37 @@ fn connect_or_start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, id
 fn connect_or_start_daemon(effective: &EffectiveConfig, _verbosity: Verbosity, _idle_timeout: u64) -> Result<Transport> {
     let server = effective.server.as_deref().ok_or("--server is required")?;
     Transport::stdio(server, effective.server_args())
+}
+
+/// How long a daemon may take to start: `--timeout`, but at least 30 s.
+fn longest_start(timeout: Option<Duration>) -> Duration {
+    let least = Duration::from_secs(30);
+    timeout.map_or(least, |t| t.max(least))
+}
+
+/// Wait for a daemon for `root` that another command started to become ready.
+fn wait_for_starting_daemon(root: &str, timeout: Option<Duration>) -> Result<Ready> {
+    let max_wait = longest_start(timeout);
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match SessionInfo::load(root) {
+            Some(SessionInfo { stage: Stage::Ready(ready), .. }) => return Ok(ready),
+            Some(info) if info.is_alive() => {}
+            _ => {
+                return Err(format!(
+                    "the daemon that was starting for {root} stopped before it was ready (`lsp-client session log` may say why)"
+                )
+                .into());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the daemon for {root} is still starting after {max_wait:?} (raise --timeout, or check `lsp-client session status`)"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Spawn `lsp-client session daemon-run` as a background process and block
@@ -1102,11 +1241,10 @@ fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout:
     // Poll for the session file to appear — this means the daemon has
     // successfully initialised the LSP server and is ready to accept clients.
     let root = &effective.root;
-    let least = Duration::from_secs(30);
-    let max_wait = effective.timeout.map_or(least, |t| t.max(least));
+    let max_wait = longest_start(effective.timeout);
     let deadline = Instant::now() + max_wait;
     loop {
-        if SessionInfo::load(root).is_some_and(|i| i.initialized) {
+        if SessionInfo::load(root).is_some_and(|i| i.ready().is_some()) {
             return Ok(());
         }
         // A daemon that has exited (typically because the language server failed to
@@ -1155,7 +1293,7 @@ fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout:
 /// with (stored in the session file); without one, it is chosen from `init_resp`, the
 /// server's own `initialize` answer, as the daemon does.
 fn output_profile(effective: &EffectiveConfig, init_resp: Option<&Value>) -> Box<dyn servers::ServerProfile> {
-    let from_daemon = || servers::by_name(SessionInfo::load(&effective.root)?.profile.as_deref()?);
+    let from_daemon = || servers::by_name(SessionInfo::load(&effective.root)?.ready()?.profile.as_deref()?);
     if init_resp.is_none()
         && let Some(profile) = from_daemon()
     {

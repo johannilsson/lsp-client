@@ -12,21 +12,64 @@ pub struct SessionInfo {
     pub server: String,
     pub language_id: Option<String>,
     pub pid: u32,
-    pub socket: String,
+    /// The language server's process id, so a daemon that is still starting can be
+    /// stopped with its server.
+    pub server_pid: Option<u32>,
     pub started_at: u64, // Unix timestamp seconds
-    pub initialized: bool,
-    /// The server's own log file, if it announced one (kotlin-lsp does).
-    pub server_log: Option<String>,
+    #[serde(flatten)]
+    pub stage: Stage,
     /// Where the daemon writes the server's stderr (see [`stderr_path`]); `None`
     /// when it is not captured (`--verbose` shows it on the terminal instead).
     pub server_stderr: Option<String>,
-    /// Name of the server profile in use (see `servers`).
-    pub profile: Option<String>,
     /// lsp-client version that started the daemon.
     pub version: Option<String>,
     /// Identifies the build of the binary that started the daemon (see
     /// [`build_id`], which cannot always tell).
     pub build: Option<String>,
+}
+
+/// How far the daemon has come.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StageFields", into = "StageFields")]
+pub enum Stage {
+    /// The server has not answered `initialize` yet, and there is no socket.
+    Starting,
+    Ready(Ready),
+}
+
+/// What is known of a daemon once it serves clients.
+#[derive(Debug, Clone)]
+pub struct Ready {
+    pub socket: String,
+    /// The server's own log file, if it announced one (kotlin-lsp does).
+    pub server_log: Option<String>,
+    /// Name of the server profile in use (see `servers`); `None` in the file of an
+    /// lsp-client from before there were profiles.
+    pub profile: Option<String>,
+}
+
+/// A [`Stage`] as the session file has it, which other builds of lsp-client read too.
+#[derive(Serialize, Deserialize)]
+struct StageFields {
+    initialized: bool,
+    socket: String,
+    server_log: Option<String>,
+    profile: Option<String>,
+}
+
+impl From<StageFields> for Stage {
+    fn from(StageFields { initialized, socket, server_log, profile }: StageFields) -> Self {
+        if initialized { Stage::Ready(Ready { socket, server_log, profile }) } else { Stage::Starting }
+    }
+}
+
+impl From<Stage> for StageFields {
+    fn from(stage: Stage) -> Self {
+        match stage {
+            Stage::Starting => StageFields { initialized: false, socket: String::new(), server_log: None, profile: None },
+            Stage::Ready(Ready { socket, server_log, profile }) => StageFields { initialized: true, socket, server_log, profile },
+        }
+    }
 }
 
 /// Identifies this build of lsp-client: the modification time of the running
@@ -84,12 +127,24 @@ impl SessionInfo {
         serde_json::from_str(&text).ok()
     }
 
+    /// `None` while the daemon is still starting.
+    pub fn ready(&self) -> Option<&Ready> {
+        match &self.stage {
+            Stage::Starting => None,
+            Stage::Ready(ready) => Some(ready),
+        }
+    }
+
+    /// Replaces the file in one step: whoever waits for the daemon to become ready
+    /// reads it meanwhile, and would take half a file for a daemon that is gone.
     pub fn save(&self) -> std::io::Result<()> {
         let path = session_path(&self.workspace);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_string(self)?)
+        let new = path.with_extension(format!("{}.tmp", self.pid));
+        std::fs::write(&new, serde_json::to_string(self)?)?;
+        std::fs::rename(new, path)
     }
 
     pub fn delete(workspace: &str) {
@@ -140,12 +195,10 @@ mod tests {
             server: "s".into(),
             language_id: Some("x".into()),
             pid: 1,
-            socket: "/s".into(),
+            server_pid: None,
             started_at: 0,
-            initialized: true,
-            server_log: None,
+            stage: Stage::Ready(Ready { socket: "/s".into(), server_log: None, profile: None }),
             server_stderr: None,
-            profile: None,
             version: Some(version.into()),
             build: Some("100.000000000".into()),
         }
@@ -181,7 +234,19 @@ mod tests {
     fn a_file_from_the_first_version_can_still_be_read() {
         let text = r#"{"workspace":"/w","server":"s","pid":1,"socket":"/s","started_at":5,"initialized":true}"#;
         let info: SessionInfo = serde_json::from_str(text).unwrap();
+        assert_eq!(info.ready().map(|r| r.socket.as_str()), Some("/s"));
         assert_eq!((info.started_at, info.version, info.language_id), (5, None, None));
+    }
+
+    #[test]
+    fn a_daemon_that_is_starting_has_no_socket() {
+        let starting = SessionInfo { stage: Stage::Starting, ..info("1.0.0") };
+        let text = serde_json::to_string(&starting).unwrap();
+        // The fields that other builds of lsp-client look for.
+        assert!(text.contains(r#""initialized":false"#) && text.contains(r#""socket":"""#), "{text}");
+        assert!(serde_json::from_str::<SessionInfo>(&text).unwrap().ready().is_none());
+        let text = serde_json::to_string(&info("1.0.0")).unwrap();
+        assert!(text.contains(r#""initialized":true"#) && text.contains(r#""socket":"/s""#), "{text}");
     }
 
     #[test]

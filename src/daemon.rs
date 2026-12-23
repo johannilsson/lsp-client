@@ -23,7 +23,7 @@
 
 use crate::protocol::{self, write_message};
 use crate::servers::{self, ImportState, ServerFacts, ServerProfile};
-use crate::session_file::{SessionInfo, unix_timestamp};
+use crate::session_file::{Ready, SessionInfo, Stage, unix_timestamp};
 use crate::text::first_chars;
 use crate::transport::{MessageReader, spawn_error};
 use crate::verbosity::Verbosity;
@@ -612,6 +612,24 @@ pub fn run_daemon(
         std::thread::spawn(move || copy_capped(server_stderr, &path, STDERR_CAP));
     }
 
+    // Say at once that this daemon exists, though it is not ready: `initialize` can
+    // take minutes (a first kotlin-lsp import), and `session status`, `stop` and
+    // `start` have to see it meanwhile (#53). If the start fails, `daemon-run`
+    // removes this.
+    let mut info = SessionInfo {
+        workspace: canonical_root.clone(),
+        server: server_bin.to_owned(),
+        language_id: Some(language_id.to_owned()),
+        pid: std::process::id(),
+        server_pid: Some(child.id()),
+        started_at: unix_timestamp(),
+        stage: Stage::Starting,
+        server_stderr: stderr_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        build: crate::session_file::build_id(),
+    };
+    info.save().inspect_err(|_| kill(&mut child))?;
+
     let server_stdin = child.stdin.take().expect("spawned with stdin piped");
     let server_stdout = child.stdout.take().expect("spawned with stdout piped");
 
@@ -672,20 +690,11 @@ pub fn run_daemon(
 
     // ---- Write session file (signals to `start` that we are ready) ----------
 
-    let info = SessionInfo {
-        workspace: canonical_root.clone(),
-        server: server_bin.to_owned(),
-        language_id: Some(language_id.to_owned()),
-        pid: std::process::id(),
+    info.stage = Stage::Ready(Ready {
         socket: socket_path.clone(),
-        started_at: unix_timestamp(),
-        initialized: true,
         server_log: core.facts.server_log.clone(),
-        server_stderr: stderr_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
         profile: Some(profile_name.to_owned()),
-        version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        build: crate::session_file::build_id(),
-    };
+    });
     info.save()?;
 
     eprintln!("[DAEMON] ready — listening on {socket_path} (idle timeout: {idle_secs}s)");
