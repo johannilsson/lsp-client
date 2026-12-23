@@ -32,6 +32,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # Only TCP mode works on Windows; this keeps it compiling.
+      - name: Clippy (Windows)
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          cargo clippy --target x86_64-pc-windows-gnu -- -D warnings
+
       - name: Test (unit)
         run: cargo test --bin lsp-client
 

@@ -73,15 +73,39 @@ pub fn progress_text(value: &Value) -> &str {
 
 /// `path` without symbolic links, or as it is if it cannot be resolved.
 pub fn canonical(path: &str) -> String {
-    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return path.to_owned();
+    };
+    let resolved = resolved.to_string_lossy();
+    if cfg!(windows) { without_verbatim_prefix(&resolved) } else { resolved.into_owned() }
+}
+
+/// Windows resolves `C:\a` to `\\?\C:\a`, a form that a file URI does not have.
+fn without_verbatim_prefix(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
 }
 
 pub fn file_uri(path: &str) -> String {
-    format!("file://{}", canonical(path))
+    let path = canonical(path);
+    if cfg!(windows) { windows_file_uri(&path) } else { format!("file://{path}") }
+}
+
+/// `file:///C:/a` for `C:\a`, and `file://server/share` for `\\server\share`.
+fn windows_file_uri(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    path.strip_prefix("//").map_or_else(|| format!("file:///{path}"), |share| format!("file://{share}"))
 }
 
 pub fn uri_to_path(uri: &str) -> &str {
-    uri.strip_prefix("file://").unwrap_or(uri)
+    if cfg!(windows) { windows_uri_to_path(uri) } else { uri.strip_prefix("file://").unwrap_or(uri) }
+}
+
+/// `C:/a` for `file:///C:/a`, and `//server/share` for `file://server/share`.
+fn windows_uri_to_path(uri: &str) -> &str {
+    uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file:")).unwrap_or(uri)
 }
 
 /// The parameters of `initialize` for the workspace at `root`. `options` is sent as
@@ -160,5 +184,19 @@ mod tests {
         assert_eq!(initialize_refusal(&json!({"error": {}})).as_deref(), Some("the language server refused to initialize: no message"));
         assert_eq!(initialize_refusal(&json!({"id": 1, "result": {"capabilities": {}}})), None);
         assert_eq!(initialize_refusal(&json!({"id": 1, "result": {}, "error": null})), None);
+    }
+
+    #[test]
+    fn windows_paths_become_file_uris_and_back() {
+        for (resolved, uri, path) in [
+            (r"\\?\C:\my project\a.rs", "file:///C:/my project/a.rs", "C:/my project/a.rs"),
+            (r"C:\a.rs", "file:///C:/a.rs", "C:/a.rs"),
+            (r"\\?\UNC\server\share\a.rs", "file://server/share/a.rs", "//server/share/a.rs"),
+        ] {
+            assert_eq!(windows_file_uri(&without_verbatim_prefix(resolved)), uri);
+            assert_eq!(windows_uri_to_path(uri), path);
+        }
+        // Not a file: shown as it is.
+        assert_eq!(windows_uri_to_path("jar:///C:/lib.jar!/A.class"), "jar:///C:/lib.jar!/A.class");
     }
 }

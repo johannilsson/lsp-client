@@ -27,6 +27,7 @@ use crate::session_file::{Ready, SessionInfo, Stage, unix_timestamp};
 use crate::text::first_chars;
 use crate::transport::{MessageReader, spawn_error};
 use crate::verbosity::Verbosity;
+use crate::wait_while;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -608,9 +609,10 @@ pub fn run_daemon(
         .spawn()
         .map_err(|e| spawn_error(server_bin, &e))?;
 
-    if let (Some(path), Some(server_stderr)) = (stderr_file.clone(), child.stderr.take()) {
-        std::thread::spawn(move || copy_capped(server_stderr, &path, STDERR_CAP));
-    }
+    let copying_stderr = stderr_file
+        .clone()
+        .zip(child.stderr.take())
+        .map(|(path, server_stderr)| std::thread::spawn(move || copy_capped(server_stderr, &path, STDERR_CAP)));
 
     // Say at once that this daemon exists, though it is not ready: `initialize` can
     // take minutes (a first kotlin-lsp import), and `session status`, `stop` and
@@ -664,7 +666,14 @@ pub fn run_daemon(
         eprintln!("[DAEMON] initialising {server_bin} for {canonical_root}");
     }
     let init_params = protocol::initialize_params(&canonical_root, options.initialization_options);
-    let init_resp = initialize(&mut core, &mut child, init_params).inspect_err(|_| kill(&mut child))?;
+    let init_resp = initialize(&mut core, &mut child, init_params).inspect_err(|_| {
+        kill(&mut child);
+        // This process ends now, and `session start` shows the end of the file. Not
+        // for long: a process that the server started may keep its stderr open.
+        if let Some(copying) = &copying_stderr {
+            wait_while(Duration::from_secs(1), || !copying.is_finished());
+        }
+    })?;
 
     // Now the server has said what it is, choose its profile (see `servers`).
     let server_name = init_resp["result"]["serverInfo"]["name"].as_str();
