@@ -23,11 +23,11 @@
 
 use crate::protocol::{self, write_message};
 use crate::servers::{self, ImportState, ServerFacts, ServerProfile};
-use crate::session_file::{unix_timestamp, SessionInfo};
+use crate::session_file::{SessionInfo, unix_timestamp};
 use crate::text::first_chars;
-use crate::transport::{spawn_error, MessageReader};
+use crate::transport::{MessageReader, spawn_error};
 use crate::verbosity::Verbosity;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -47,7 +47,9 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 enum Profile {
     /// The server has not answered yet. Its notifications so far are kept, to hand to
     /// the profile once it is known.
-    Undecided { early: Vec<Value> },
+    Undecided {
+        early: Vec<Value>,
+    },
     Decided(Box<dyn ServerProfile>),
 }
 
@@ -213,10 +215,7 @@ impl DaemonCore {
                     let value = &msg["params"]["value"];
                     let text = protocol::progress_text(value);
                     let pct = value["percentage"].as_u64().map_or_default(|p| format!(" {p}%"));
-                    eprintln!(
-                        "[DAEMON] $/progress {kind}{pct} {text} (pending: {})",
-                        self.pending_progress.len()
-                    );
+                    eprintln!("[DAEMON] $/progress {kind}{pct} {text} (pending: {})", self.pending_progress.len());
                 }
             }
             _ => {
@@ -258,9 +257,7 @@ impl DaemonCore {
                 Err(RecvTimeoutError::Timeout) => {
                     let quiet = last_activity.elapsed();
                     let import_running = matches!(self.facts.import, ImportState::Running { .. });
-                    let idle = self.pending_progress.is_empty()
-                        && !import_running
-                        && quiet >= Duration::from_millis(500);
+                    let idle = self.pending_progress.is_empty() && !import_running && quiet >= Duration::from_millis(500);
                     // Some servers never end a progress token, so a server that has gone
                     // quiet for 2 s counts as done even with one still open.  The one
                     // exception is a project import the server announced and has not
@@ -351,9 +348,10 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
         };
 
         if verbosity.is_verbose()
-            && let Some(m) = method {
-                eprintln!("[DAEMON] client >>> {m}");
-            }
+            && let Some(m) = method
+        {
+            eprintln!("[DAEMON] client >>> {m}");
+        }
 
         match method {
             // ------------------------------------------------------------------
@@ -402,9 +400,7 @@ fn handle_connection(stream: UnixStream, shared: &Shared) {
             Some("lsp-client/waitIdle") => {
                 // Block until the server finishes all in-progress work, then
                 // respond so the caller knows it's safe to query.
-                let max_wait = msg["params"]["timeoutMs"]
-                    .as_u64()
-                    .map_or(Duration::from_secs(300), Duration::from_millis);
+                let max_wait = msg["params"]["timeoutMs"].as_u64().map_or(Duration::from_secs(300), Duration::from_millis);
                 let mut core = lock(&shared.core);
                 let idle = core.wait_for_idle(max_wait, IdleWait::Done);
                 let result = json!({
@@ -485,10 +481,13 @@ fn rewrite_repeat_open(core: &mut DaemonCore, msg: Value) -> Value {
     if core.verbosity.is_verbose() {
         eprintln!("[DAEMON] rewriting didOpen → didChange v{new_version} for {uri}");
     }
-    protocol::notification("textDocument/didChange", json!({
-        "textDocument": {"uri": uri, "version": new_version},
-        "contentChanges": [{"text": text}],
-    }))
+    protocol::notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": new_version},
+            "contentChanges": [{"text": text}],
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -652,9 +651,7 @@ pub fn run_daemon(
     };
     info.save()?;
 
-    eprintln!(
-        "[DAEMON] ready — listening on {socket_path} (idle timeout: {idle_secs}s)"
-    );
+    eprintln!("[DAEMON] ready — listening on {socket_path} (idle timeout: {idle_secs}s)");
 
     // ---- Main accept loop ---------------------------------------------------
 
@@ -695,8 +692,7 @@ pub fn run_daemon(
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let idle = shared.active.load(Ordering::SeqCst) == 0
-                    && lock(&shared.last_activity).elapsed().as_secs() >= idle_secs;
+                let idle = shared.active.load(Ordering::SeqCst) == 0 && lock(&shared.last_activity).elapsed().as_secs() >= idle_secs;
                 if idle_secs > 0 && idle {
                     eprintln!("[DAEMON] idle timeout — shutting down");
                     break;

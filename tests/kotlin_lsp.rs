@@ -14,10 +14,7 @@ use std::process::{Command, Output};
 const BINARY: &str = env!("CARGO_BIN_EXE_lsp-client");
 
 fn kotlin_lsp_available() -> bool {
-    Command::new("kotlin-lsp")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    Command::new("kotlin-lsp").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// A project directory that stops its daemon and deletes itself on drop.
@@ -67,7 +64,8 @@ fn stderr(o: &Output) -> String {
 }
 
 const GRADLE: &str = "plugins { kotlin(\"jvm\") version \"2.4.21\" }\nrepositories { mavenCentral() }\n";
-const MAVEN: &str = "<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>t</artifactId><version>1</version></project>\n";
+const MAVEN: &str =
+    "<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>t</artifactId><version>1</version></project>\n";
 
 #[test]
 fn folder_without_a_build_file_is_reported() {
@@ -135,10 +133,7 @@ fn initialization_options_reach_the_server() {
     let p = Project::new("initopts", &[("build.gradle.kts", GRADLE)]);
     let index = p.path().join("my-index");
     // TOML literal string, so no escaping of the path is needed.
-    let cfg = format!(
-        "server = \"kotlin-lsp\"\nlanguage_id = \"kotlin\"\n\n[initialization_options]\nindexDir = '{}'\n",
-        index.display()
-    );
+    let cfg = format!("server = \"kotlin-lsp\"\nlanguage_id = \"kotlin\"\n\n[initialization_options]\nindexDir = '{}'\n", index.display());
     std::fs::write(p.path().join(".lsp-client.toml"), cfg).unwrap();
     let out = p.run(&["session", "start", "--wait"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -159,10 +154,7 @@ fn failed_import_names_the_server_log_and_session_log_shows_it() {
     let out = p.start(&[]);
     assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     let err = stderr(&out);
-    let log = err
-        .split("server log: ")
-        .nth(1)
-        .map_or_default(|rest| rest.lines().next().unwrap_or("").trim().to_string());
+    let log = err.split("server log: ").nth(1).map_or_default(|rest| rest.lines().next().unwrap_or("").trim().to_string());
     assert!(log.starts_with('/') && std::path::Path::new(&log).exists(), "no usable log path in: {err}");
     // `session status` shows the same file, and `session log` prints the end of it.
     let status = p.run(&["session", "status"]);
@@ -184,12 +176,19 @@ fn tcp_mode_still_starts_kotlin_lsp_when_nothing_is_listening() {
     let p = Project::new("tcp", &[]);
     let main = p.path().join("src/Main.kt");
     let out = p.run(&[
-        "--tcp", "--port", &port.to_string(), "--server", "kotlin-lsp", "--language-id", "kotlin",
-        "query", "symbols", main.to_str().unwrap(),
+        "--tcp",
+        "--port",
+        &port.to_string(),
+        "--server",
+        "kotlin-lsp",
+        "--language-id",
+        "kotlin",
+        "query",
+        "symbols",
+        main.to_str().unwrap(),
     ]);
     // The server keeps running for the next client (`--multi-client`): stop this one.
     let _ = Command::new("pkill").args(["-f", &format!("socket 127.0.0.1:{port}")]).status();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("main"), "stdout: {}", String::from_utf8_lossy(&out.stdout));
 }
-

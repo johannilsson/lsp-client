@@ -15,20 +15,20 @@ mod transport;
 mod verbosity;
 
 use clap::{Parser, Subcommand};
+use format::{
+    ContextAnswers, Shown, diagnostic_items, format_calls, format_capabilities, format_code_actions, format_completion, format_context,
+    format_diagnostics, format_hover, format_inlay_hints, format_locations, format_references, format_rename, format_semantic_tokens,
+    format_signature_help, format_symbols, format_workspace_symbols,
+};
+use protocol::canonical;
+use serde_json::{Value, json};
+use servers::ImportState;
+use session::{CallDirection, IdleResult, LspSession, Place, WaitOutcome};
+use session_file::{SessionInfo, unix_timestamp};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::exit;
 use std::time::{Duration, Instant};
-use format::{
-    diagnostic_items, format_calls, format_capabilities, format_code_actions, format_completion, format_context,
-    format_diagnostics, format_hover, format_inlay_hints, format_locations, format_references, format_rename,
-    format_semantic_tokens, format_signature_help, format_symbols, format_workspace_symbols, ContextAnswers, Shown,
-};
-use protocol::canonical;
-use serde_json::{json, Value};
-use servers::ImportState;
-use session::{CallDirection, IdleResult, LspSession, Place, WaitOutcome};
-use session_file::{unix_timestamp, SessionInfo};
 use transport::Transport;
 use verbosity::Verbosity;
 
@@ -140,10 +140,9 @@ impl Output {
     /// Print the answer `resp`, which `text` turns into text.
     fn print(self, resp: &Value, text: impl FnOnce() -> String) {
         match self {
-            Output::Json => println!(
-                "{}",
-                json!({"ok": resp.get("error").is_none(), "result": resp.get("result"), "error": resp.get("error")})
-            ),
+            Output::Json => {
+                println!("{}", json!({"ok": resp.get("error").is_none(), "result": resp.get("result"), "error": resp.get("error")}));
+            }
             Output::Text => println!("{}", text()),
         }
     }
@@ -172,12 +171,9 @@ fn parse_cli() -> Cli {
     use clap::{CommandFactory, Parser as _};
     let mut flags = std::collections::HashSet::new();
     value_flags(&Cli::command(), &mut flags);
-    let expanded = position_args::expand(
-        std::env::args().collect(),
-        &flags,
-        &|path| std::fs::read_to_string(path).ok(),
-        &|path| std::path::Path::new(path).exists(),
-    );
+    let expanded = position_args::expand(std::env::args().collect(), &flags, &|path| std::fs::read_to_string(path).ok(), &|path| {
+        std::path::Path::new(path).exists()
+    });
     match expanded {
         Ok(e) => {
             if let Some(note) = e.note {
@@ -393,32 +389,25 @@ fn build_effective_config(cli: &Cli) -> EffectiveConfig {
     };
 
     // CLI > config file `root` field > directory containing config file > CWD
-    let root = cli
-        .root
-        .clone()
-        .or_else(|| file_config.root.clone())
-        .or(config_dir)
-        .unwrap_or(cwd);
+    let root = cli.root.clone().or_else(|| file_config.root.clone()).or(config_dir).unwrap_or(cwd);
     // Canonicalize so the CLI and the daemon always hash the same string.
     // Without this, symlinked paths (common with git worktrees) produce a
     // different hash than the canonical path the daemon stores, causing the
     // CLI to fail to find a running daemon.
     let root = canonical(&root);
 
-    let config_timeout = file_config.timeout.as_deref().and_then(|s| {
-        parse_duration(s).inspect_err(|e| eprintln!("Warning: ignoring `timeout` in .lsp-client.toml: {e}")).ok()
-    });
+    let config_timeout = file_config
+        .timeout
+        .as_deref()
+        .and_then(|s| parse_duration(s).inspect_err(|e| eprintln!("Warning: ignoring `timeout` in .lsp-client.toml: {e}")).ok());
 
     EffectiveConfig {
         root,
         server: cli.server.clone().or(file_config.server),
         language_id: cli.language_id.clone().or(file_config.language_id),
-        no_server_stdio_flag: cli.no_server_stdio_flag
-            || file_config.no_server_stdio_flag.unwrap_or(false),
+        no_server_stdio_flag: cli.no_server_stdio_flag || file_config.no_server_stdio_flag.unwrap_or(false),
         build_tool: cli.build_tool.clone().or(file_config.build_tool),
-        initialization_options: file_config
-            .initialization_options
-            .and_then(|v| serde_json::to_value(v).ok()),
+        initialization_options: file_config.initialization_options.and_then(|v| serde_json::to_value(v).ok()),
         server_profile: cli.server_profile.clone().or(file_config.server_profile),
         timeout: cli.timeout.or(config_timeout),
     }
@@ -1029,11 +1018,7 @@ impl Context<'_> {
 /// running.  Falls back to a direct stdio spawn if starting the daemon fails
 /// (e.g., on non-Unix platforms).
 #[cfg(unix)]
-fn connect_or_start_daemon(
-    effective: &EffectiveConfig,
-    verbosity: Verbosity,
-    idle_timeout: u64,
-) -> Result<Transport> {
+fn connect_or_start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) -> Result<Transport> {
     let root = &effective.root;
     // Try an existing live session first.
     if let Some(info) = SessionInfo::load(root) {
@@ -1054,8 +1039,7 @@ fn connect_or_start_daemon(
     if verbosity.is_verbose() {
         eprintln!("[DEBUG] auto-starting daemon for {root}");
     }
-    start_daemon(effective, verbosity, idle_timeout)
-        .map_err(|e| format!("failed to start daemon: {e}"))?;
+    start_daemon(effective, verbosity, idle_timeout).map_err(|e| format!("failed to start daemon: {e}"))?;
 
     match SessionInfo::load(root) {
         Some(info) => Transport::unix_socket(&info.socket),
@@ -1064,11 +1048,7 @@ fn connect_or_start_daemon(
 }
 
 #[cfg(not(unix))]
-fn connect_or_start_daemon(
-    effective: &EffectiveConfig,
-    _verbosity: Verbosity,
-    _idle_timeout: u64,
-) -> Result<Transport> {
+fn connect_or_start_daemon(effective: &EffectiveConfig, _verbosity: Verbosity, _idle_timeout: u64) -> Result<Transport> {
     let server = effective.server.as_deref().ok_or("--server is required")?;
     Transport::stdio(server, effective.server_args())
 }
@@ -1078,21 +1058,11 @@ fn connect_or_start_daemon(
 /// configured `--timeout` (at least 30 s) elapses.  JVM-based servers such as
 /// kotlin-lsp can take longer than 30 s just to answer `initialize` on a large
 /// Gradle/Android workspace.
-fn start_daemon(
-    effective: &EffectiveConfig,
-    verbosity: Verbosity,
-    idle_timeout: u64,
-) -> Result<()> {
+fn start_daemon(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout: u64) -> Result<()> {
     use std::process::Stdio;
 
-    let server = effective
-        .server
-        .as_deref()
-        .ok_or("--server is required to start a daemon")?;
-    let language_id = effective
-        .language_id
-        .as_deref()
-        .ok_or("--language-id is required to start a daemon")?;
+    let server = effective.server.as_deref().ok_or("--server is required to start a daemon")?;
+    let language_id = effective.language_id.as_deref().ok_or("--language-id is required to start a daemon")?;
 
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(&exe);
@@ -1170,10 +1140,7 @@ fn start_daemon(
 /// The server profile for tidying answers. With a daemon it is the one the daemon runs
 /// with (stored in the session file); without one, it is chosen from `init_resp`, the
 /// server's own `initialize` answer, as the daemon does.
-fn output_profile(
-    effective: &EffectiveConfig,
-    init_resp: Option<&Value>,
-) -> Box<dyn servers::ServerProfile> {
+fn output_profile(effective: &EffectiveConfig, init_resp: Option<&Value>) -> Box<dyn servers::ServerProfile> {
     let from_daemon = || servers::by_name(SessionInfo::load(&effective.root)?.profile.as_deref()?);
     if init_resp.is_none()
         && let Some(profile) = from_daemon()
@@ -1181,8 +1148,7 @@ fn output_profile(
         return profile;
     }
     let server_name = init_resp.and_then(|r| r["result"]["serverInfo"]["name"].as_str());
-    servers::select(effective.server_profile.as_deref(), server_name)
-        .expect("`main` has checked the profile asked for")
+    servers::select(effective.server_profile.as_deref(), server_name).expect("`main` has checked the profile asked for")
 }
 
 /// Ask the daemon at `socket` for its project import state, waiting a few

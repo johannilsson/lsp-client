@@ -1,0 +1,3 @@
+# As in diagrams: the code was written with long lines, and splits badly at the default 100.
+max_width = 140
+use_small_heuristics = "Max"

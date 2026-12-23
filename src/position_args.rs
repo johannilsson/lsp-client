@@ -11,9 +11,18 @@ use std::collections::HashSet;
 
 /// Query subcommands that take `<file> <line> <col>`.
 const POSITION_COMMANDS: &[&str] = &[
-    "hover", "definition", "implementation", "type-definition", "incoming-calls",
-    "outgoing-calls", "references", "completion", "signature-help", "code-action",
-    "rename", "context",
+    "hover",
+    "definition",
+    "implementation",
+    "type-definition",
+    "incoming-calls",
+    "outgoing-calls",
+    "references",
+    "completion",
+    "signature-help",
+    "code-action",
+    "rename",
+    "context",
 ];
 
 /// Arguments rewritten for clap, and a note to print (which occurrence of a
@@ -108,9 +117,7 @@ pub fn expand(
         }
     }
 
-    let is_position_query = positions.len() >= 2
-        && out[positions[0]] == "query"
-        && POSITION_COMMANDS.contains(&out[positions[1]].as_str());
+    let is_position_query = positions.len() >= 2 && out[positions[0]] == "query" && POSITION_COMMANDS.contains(&out[positions[1]].as_str());
     if !is_position_query {
         if symbol.is_some() {
             return Err("--symbol only goes with a position query (hover, definition, references, …)".into());
@@ -145,9 +152,7 @@ pub fn expand(
     let text = read(&file).ok_or_else(|| format!("cannot read {file}"))?;
     let Occurrence { col, count } = find_symbol(&text, line, &name).map_err(|e| format!("{file}: {e}"))?;
     out.insert(file_at + 2, col.to_string());
-    let note = (count > 1).then(|| {
-        format!("Note: `{name}` is on line {line} {count} times; using the first, at {line}:{col}.")
-    });
+    let note = (count > 1).then(|| format!("Note: `{name}` is on line {line} {count} times; using the first, at {line}:{col}."));
     Ok(Expanded { args: out, note })
 }
 
@@ -159,12 +164,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<Expanded, String> {
         let flags: HashSet<String> = ["--root".to_owned()].into();
-        expand(
-            args.iter().map(ToString::to_string).collect(),
-            &flags,
-            &|_| Some(SRC.to_owned()),
-            &|p| p == "weird:1",
-        )
+        expand(args.iter().map(ToString::to_string).collect(), &flags, &|_| Some(SRC.to_owned()), &|p| p == "weird:1")
     }
 
     fn args(e: Result<Expanded, String>) -> Vec<String> {
@@ -180,10 +180,7 @@ mod tests {
     #[test]
     fn file_line_col_is_split() {
         assert_eq!(args(run(&["x", "query", "hover", "src/a.rs:2:9"])), ["query", "hover", "src/a.rs", "2", "9"]);
-        assert_eq!(
-            args(run(&["x", "query", "rename", "a.rs:2:9", "sum"])),
-            ["query", "rename", "a.rs", "2", "9", "sum"]
-        );
+        assert_eq!(args(run(&["x", "query", "rename", "a.rs:2:9", "sum"])), ["query", "rename", "a.rs", "2", "9", "sum"]);
     }
 
     #[test]

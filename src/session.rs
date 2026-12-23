@@ -2,7 +2,7 @@ use crate::protocol::{self, file_uri, strings};
 use crate::servers::ImportState;
 use crate::transport::{Result, Transport};
 use crate::verbosity::Verbosity;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -110,15 +110,7 @@ pub enum CallDirection {
 
 impl LspSession {
     pub fn new(transport: Transport, verbosity: Verbosity, timeout: Option<Duration>) -> Self {
-        Self {
-            transport,
-            next_id: 1,
-            verbosity,
-            timeout,
-            last_idle_result: None,
-            opened: HashMap::new(),
-            init_options: None,
-        }
+        Self { transport, next_id: 1, verbosity, timeout, last_idle_result: None, opened: HashMap::new(), init_options: None }
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -137,10 +129,7 @@ impl LspSession {
             // Server-initiated request: has both "method" and "id" — ack it
             if response.get("method").is_some() && response.get("id").is_some() {
                 if self.verbosity.is_verbose() {
-                    eprintln!(
-                        "[DEBUG] <<< server request: {} (id={})",
-                        response["method"], response["id"]
-                    );
+                    eprintln!("[DEBUG] <<< server request: {} (id={})", response["method"], response["id"]);
                 }
                 self.transport.send(&protocol::response(&response["id"], Value::Null))?;
                 continue;
@@ -190,14 +179,17 @@ impl LspSession {
         let text = read_file(file_path)?;
         let uri = file_uri(file_path);
         let document = OpenDocument { version: 1, modified: modified(file_path) };
-        self.notify("textDocument/didOpen", json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": language_id,
-                "version": document.version,
-                "text": text,
-            }
-        }))?;
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": document.version,
+                    "text": text,
+                }
+            }),
+        )?;
         self.opened.insert(uri, document);
         // Wait for server to finish indexing before we query.
         // Only possible in TCP mode — Unix socket (daemon mode) handles this server-side.
@@ -216,10 +208,13 @@ impl LspSession {
         document.version += 1;
         document.modified = modified(file_path);
         let new_version = document.version;
-        self.notify("textDocument/didChange", json!({
-            "textDocument": {"uri": uri, "version": new_version},
-            "contentChanges": [{"text": text}],
-        }))
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": new_version},
+                "contentChanges": [{"text": text}],
+            }),
+        )
     }
 
     /// Ensure the server has the current content of `file_path`.
@@ -257,10 +252,7 @@ impl LspSession {
         // Leave the socket read timeout a little longer than the daemon's own
         // deadline so we receive its "timeout" answer rather than an I/O error.
         self.transport.set_read_timeout(Some(max_wait + Duration::from_secs(10)));
-        let resp = self.request(
-            "lsp-client/waitIdle",
-            json!({"timeoutMs": u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX)}),
-        )?;
+        let resp = self.request("lsp-client/waitIdle", json!({"timeoutMs": u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX)}))?;
         let result = &resp["result"];
         // Older daemons answer with a bare string.
         let status = result["status"].as_str().or_else(|| result.as_str()).unwrap_or("idle");
@@ -315,8 +307,13 @@ impl LspSession {
                         let token = &msg["params"]["token"];
                         let kind = msg["params"]["value"]["kind"].as_str().unwrap_or("");
                         match kind {
-                            "begin" => { any_tokens = true; pending.insert(token.clone()); }
-                            "end" => { pending.remove(token); }
+                            "begin" => {
+                                any_tokens = true;
+                                pending.insert(token.clone());
+                            }
+                            "end" => {
+                                pending.remove(token);
+                            }
                             _ => {}
                         }
                         if self.verbosity.is_verbose() {

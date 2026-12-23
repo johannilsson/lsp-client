@@ -32,9 +32,8 @@ pub fn find_config(start_dir: &str) -> Option<FoundConfig> {
             let contents = std::fs::read_to_string(&candidate)
                 .inspect_err(|e| eprintln!("Warning: failed to read {}: {e}", candidate.display()))
                 .ok()?;
-            let config = toml::from_str(&contents)
-                .inspect_err(|e| eprintln!("Warning: failed to parse {}: {e}", candidate.display()))
-                .ok()?;
+            let config =
+                toml::from_str(&contents).inspect_err(|e| eprintln!("Warning: failed to parse {}: {e}", candidate.display())).ok()?;
             return Some(FoundConfig { dir: dir.to_owned(), config });
         }
         dir = dir.parent()?;

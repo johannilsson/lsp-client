@@ -18,7 +18,7 @@
 //! else.
 
 use crate::protocol::strings;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 mod kotlin_lsp;
 
@@ -207,9 +207,7 @@ pub fn for_binary(requested: Option<&str>, server_bin: &str) -> Result<Box<dyn S
 pub fn select(requested: Option<&str>, server_info_name: Option<&str>) -> Result<Box<dyn ServerProfile>, String> {
     match requested {
         None | Some("auto") => Ok(detect(server_info_name)),
-        Some(name) => by_name(name).ok_or_else(|| {
-            format!("unknown server profile '{name}' (known: auto, {})", KNOWN.join(", "))
-        }),
+        Some(name) => by_name(name).ok_or_else(|| format!("unknown server profile '{name}' (known: auto, {})", KNOWN.join(", "))),
     }
 }
 

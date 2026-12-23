@@ -46,10 +46,7 @@ impl Workspace {
     /// `session start --wait` with the fake server, and `extra` environment / flags.
     fn start_fake(&self, extra_args: &[&str], env: &[(&str, &str)]) -> Output {
         let server = fake_server();
-        let mut args = vec![
-            "--timeout", "60s", "--server", server.to_str().unwrap(), "--no-server-stdio-flag",
-            "--language-id", "plain",
-        ];
+        let mut args = vec!["--timeout", "60s", "--server", server.to_str().unwrap(), "--no-server-stdio-flag", "--language-id", "plain"];
         args.extend_from_slice(extra_args);
         args.extend_from_slice(&["session", "start", "--wait"]);
         self.run_env(&args, env)
@@ -74,8 +71,16 @@ fn server_that_never_ends_a_progress_token_is_still_ready() {
     let started = Instant::now();
     // A long timeout: the wait must not use all of it just because a token stays open.
     let out = ws.run(&[
-        "--timeout", "5m", "--server", server.to_str().unwrap(), "--no-server-stdio-flag",
-        "--language-id", "plain", "session", "start", "--wait",
+        "--timeout",
+        "5m",
+        "--server",
+        server.to_str().unwrap(),
+        "--no-server-stdio-flag",
+        "--language-id",
+        "plain",
+        "session",
+        "start",
+        "--wait",
     ]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
@@ -94,9 +99,7 @@ fn server_that_never_ends_a_progress_token_is_still_ready() {
 fn server_that_exits_at_startup_fails_quickly_even_with_a_long_timeout() {
     let ws = Workspace::new("dead-server");
     let started = Instant::now();
-    let out = ws.run(&[
-        "--timeout", "5m", "--server", "false", "--language-id", "plain", "session", "start", "--wait",
-    ]);
+    let out = ws.run(&["--timeout", "5m", "--server", "false", "--language-id", "plain", "session", "start", "--wait"]);
     assert_ne!(out.status.code(), Some(0));
     assert!(started.elapsed() < Duration::from_secs(30), "took {:?}", started.elapsed());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -140,10 +143,8 @@ fn a_server_that_calls_itself_kotlin_lsp_gets_the_kotlin_lsp_profile() {
         return;
     }
     let ws = Workspace::new("is-kotlin");
-    let out = ws.start_fake(
-        &[],
-        &[("FAKE_LSP_INTELLIJ", "1"), ("FAKE_LSP_SERVER_NAME", KOTLIN_NAME), ("FAKE_LSP_LOG_FILE", "/tmp/fake.log")],
-    );
+    let out =
+        ws.start_fake(&[], &[("FAKE_LSP_INTELLIJ", "1"), ("FAKE_LSP_SERVER_NAME", KOTLIN_NAME), ("FAKE_LSP_LOG_FILE", "/tmp/fake.log")]);
     assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     // The log file was announced before `initialize` was answered, so this also
     // checks that what arrives before the profile is known reaches it.
@@ -194,8 +195,18 @@ fn tcp_mode_does_not_start_a_server_it_does_not_know_how_to_start() {
     let file = ws.0.join("a.txt");
     let started = Instant::now();
     let out = ws.run(&[
-        "--tcp", "--port", &port, "--server", "python3", "--language-id", "plain",
-        "query", "hover", file.to_str().unwrap(), "1", "1",
+        "--tcp",
+        "--port",
+        &port,
+        "--server",
+        "python3",
+        "--language-id",
+        "plain",
+        "query",
+        "hover",
+        file.to_str().unwrap(),
+        "1",
+        "1",
     ]);
     assert_ne!(out.status.code(), Some(0));
     let err = String::from_utf8_lossy(&out.stderr);
@@ -221,12 +232,23 @@ fn an_unknown_profile_name_stops_tcp_mode_too() {
     let port = free_port().to_string();
     let file = ws.0.join("a.txt");
     let out = ws.run(&[
-        "--tcp", "--port", &port, "--server", "python3", "--server-profile", "bogus", "--language-id", "plain",
-        "query", "hover", file.to_str().unwrap(), "1", "1",
+        "--tcp",
+        "--port",
+        &port,
+        "--server",
+        "python3",
+        "--server-profile",
+        "bogus",
+        "--language-id",
+        "plain",
+        "query",
+        "hover",
+        file.to_str().unwrap(),
+        "1",
+        "1",
     ]);
     assert_eq!(out.status.code(), Some(2));
 }
-
 
 #[test]
 fn a_daemon_from_another_build_of_the_same_version_is_reported() {
@@ -245,16 +267,9 @@ fn a_daemon_from_another_build_of_the_same_version_is_reported() {
     // A copy has the same version but a newer modification time, as after a rebuild.
     let copy = std::env::temp_dir().join(format!("lsp-client-copy-{}", std::process::id()));
     std::fs::copy(BINARY, &copy).unwrap();
-    let other = Command::new(&copy)
-        .args(["--root", ws.0.to_str().unwrap(), "session", "status"])
-        .output()
-        .unwrap();
+    let other = Command::new(&copy).args(["--root", ws.0.to_str().unwrap(), "session", "status"]).output().unwrap();
     let _ = std::fs::remove_file(&copy);
-    assert!(
-        stderr(&other).contains("different build of lsp-client") && stderr(&other).contains("session stop"),
-        "{}",
-        stderr(&other)
-    );
+    assert!(stderr(&other).contains("different build of lsp-client") && stderr(&other).contains("session stop"), "{}", stderr(&other));
 }
 
 #[test]
@@ -339,7 +354,10 @@ fn parallel_queries_each_get_their_own_answer() {
         let o = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&o.stdout);
         assert!(o.status.success(), "hover {line}: {}", stderr(&o));
-        assert!(stdout.contains(&format!("at line {line}\n")) || stdout.trim_end().ends_with(&format!("at line {line}")), "hover {line} got: {stdout}");
+        assert!(
+            stdout.contains(&format!("at line {line}\n")) || stdout.trim_end().ends_with(&format!("at line {line}")),
+            "hover {line} got: {stdout}"
+        );
     }
 }
 
@@ -351,8 +369,16 @@ fn a_server_that_fails_at_startup_leaves_its_error_readable() {
     std::process::Command::new("chmod").arg("+x").arg(&script).status().unwrap();
 
     let out = ws.run(&[
-        "--timeout", "60s", "--server", script.to_str().unwrap(), "--no-server-stdio-flag",
-        "--language-id", "plain", "session", "start", "--wait",
+        "--timeout",
+        "60s",
+        "--server",
+        script.to_str().unwrap(),
+        "--no-server-stdio-flag",
+        "--language-id",
+        "plain",
+        "session",
+        "start",
+        "--wait",
     ]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("broken-server: no JDK found"), "start: {}", stderr(&out));
@@ -373,12 +399,8 @@ fn a_running_server_s_stderr_is_shown_and_removed_on_stop() {
     assert!(out.status.success(), "start failed: {}", stderr(&out));
 
     let status = status_stdout(&ws);
-    let path = status
-        .lines()
-        .find_map(|l| l.strip_prefix("stderr:"))
-        .unwrap_or_else(|| panic!("no stderr: line in\n{status}"))
-        .trim()
-        .to_owned();
+    let path =
+        status.lines().find_map(|l| l.strip_prefix("stderr:")).unwrap_or_else(|| panic!("no stderr: line in\n{status}")).trim().to_owned();
     let log = ws.run(&["session", "log"]);
     assert!(String::from_utf8_lossy(&log.stdout).contains("fake server says hello on stderr"), "log: {}", stderr(&log));
 

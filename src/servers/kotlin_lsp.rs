@@ -12,7 +12,7 @@
 use super::{ImportState, ServerFacts, ServerProfile};
 use crate::protocol::{as_index, line_col, strings, uri_to_path};
 use crate::text::{first_chars, is_ident, read_tail, replace_links};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 
 /// True if `serverInfo.name` from `initialize` is kotlin-lsp's
@@ -41,9 +41,7 @@ impl KotlinLsp {
     /// One message per folder of a finished import that was not imported.
     fn import_problems(&self, folders: &Value, server_log: Option<&str>) -> Vec<String> {
         // The cause is in the server log, above its "sync failed" line.
-        let cause = server_log
-            .and_then(|log| read_tail(Path::new(log), 512 * 1024).ok())
-            .and_then(|tail| failure_cause(&tail.text));
+        let cause = server_log.and_then(|log| read_tail(Path::new(log), 512 * 1024).ok()).and_then(|tail| failure_cause(&tail.text));
         let mut problems = Vec::new();
         for folder in folders.as_array().into_iter().flatten() {
             let uri = folder["folderUri"].as_str().unwrap_or("?");
@@ -134,8 +132,7 @@ impl ServerProfile for KotlinLsp {
             return true;
         }
         let start = &diagnostic["range"]["start"];
-        let (Some(source), Some(line), Some(col)) = (source, as_index(&start["line"]), as_index(&start["character"]))
-        else {
+        let (Some(source), Some(line), Some(col)) = (source, as_index(&start["line"]), as_index(&start["character"])) else {
             return true;
         };
         !is_composable_declaration(source, line, col)
@@ -185,11 +182,7 @@ impl ServerProfile for KotlinLsp {
             return None;
         }
         let want = build_tool.map(str::to_lowercase).filter(|t| !t.is_empty())?;
-        params["actions"]
-            .as_array()?
-            .iter()
-            .find(|a| a["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want)))
-            .cloned()
+        params["actions"].as_array()?.iter().find(|a| a["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&want))).cloned()
     }
 }
 
@@ -225,14 +218,12 @@ fn failure_cause(log: &str) -> Option<String> {
     let is_marker = |l: &str| l.contains("Unable to import") || l.contains("Gradle sync failed");
     let end = lines.iter().rposition(|l| is_marker(l))?;
     let start = lines[..end].iter().rposition(|l| l.contains("Importing with")).map_or(0, |i| i + 1);
-    lines[start..end]
-        .iter()
-        .map(|l| log_message(l))
-        .find(|m| !m.is_empty() && !is_marker(m) && CAUSES.iter().any(|c| m.contains(c)))
-        .map(|m| {
+    lines[start..end].iter().map(|l| log_message(l)).find(|m| !m.is_empty() && !is_marker(m) && CAUSES.iter().any(|c| m.contains(c))).map(
+        |m| {
             let start = first_chars(m, 300);
             if start.len() < m.len() { format!("{start}…") } else { m.to_owned() }
-        })
+        },
+    )
 }
 
 /// Decode `%XX` escapes (as in a URI query string).
@@ -420,15 +411,9 @@ mod tests {
     #[test]
     fn the_build_tool_answers_the_matching_button() {
         let mut kt = KotlinLsp::default();
-        assert_eq!(
-            kt.answer_request("window/showMessageRequest", &buttons(), Some("maven")),
-            Some(json!({"title": "Use Maven"}))
-        );
+        assert_eq!(kt.answer_request("window/showMessageRequest", &buttons(), Some("maven")), Some(json!({"title": "Use Maven"})));
         // Case-insensitive.
-        assert_eq!(
-            kt.answer_request("window/showMessageRequest", &buttons(), Some("Gradle")),
-            Some(json!({"title": "Use Gradle"}))
-        );
+        assert_eq!(kt.answer_request("window/showMessageRequest", &buttons(), Some("Gradle")), Some(json!({"title": "Use Gradle"})));
     }
 
     #[test]
@@ -455,9 +440,7 @@ mod tests {
 
     #[test]
     fn failed_imports_point_at_the_server_log() {
-        let failed = |server_log| {
-            ImportProblem::Failed { message: "Gradle sync failed", cause: None, server_log }.describe("/p/app/")
-        };
+        let failed = |server_log| ImportProblem::Failed { message: "Gradle sync failed", cause: None, server_log }.describe("/p/app/");
         let f = failed(None);
         assert!(f.contains("/p/app/") && f.contains("Gradle sync failed") && f.contains("server log"), "{f}");
         // By name, when the server announced it.
@@ -606,7 +589,9 @@ mod tests {
             Some("Compose Preview failed for ':app' (variant 'release'): Unit tests are disabled for this variant")
         );
         // Only the last import counts: a cause from an earlier one is not reused.
-        let later = format!("{SYNC_LOG}2026-11-21 11:01:00,000 [  1000]   INFO - #i - Importing with Gradle\n2026-11-21 11:01:05,000 [  2000]   INFO - #i - Gradle sync failed\n");
+        let later = format!(
+            "{SYNC_LOG}2026-11-21 11:01:00,000 [  1000]   INFO - #i - Importing with Gradle\n2026-11-21 11:01:05,000 [  2000]   INFO - #i - Gradle sync failed\n"
+        );
         assert_eq!(failure_cause(&later), None);
         assert_eq!(failure_cause("nothing failed here\n"), None);
         // Lines without IntelliJ's prefix are taken as they are.
@@ -635,7 +620,10 @@ mod tests {
     fn the_build_tool_question_is_noticed() {
         let mut kt = KotlinLsp::default();
         let mut facts = ServerFacts::default();
-        kt.on_message(&json!({"method": "window/showMessageRequest", "id": 3, "params": {"message": "Restart?", "actions": [{"title": "OK"}]}}), &mut facts);
+        kt.on_message(
+            &json!({"method": "window/showMessageRequest", "id": 3, "params": {"message": "Restart?", "actions": [{"title": "OK"}]}}),
+            &mut facts,
+        );
         assert!(!facts.build_tool_asked);
         kt.on_message(&json!({"method": "window/showMessageRequest", "id": 4, "params": buttons()}), &mut facts);
         assert!(facts.build_tool_asked);

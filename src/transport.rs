@@ -30,10 +30,11 @@ impl MessageReader {
         let mut tmp = [0u8; 4096];
         match self.inner.read(&mut tmp) {
             Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed connection")),
-            Ok(n) => { self.buf.extend_from_slice(&tmp[..n]); Ok(Fill::Read) }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                Ok(Fill::TimedOut)
+            Ok(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                Ok(Fill::Read)
             }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(Fill::TimedOut),
             Err(e) => Err(e),
         }
     }
@@ -130,12 +131,7 @@ impl Transport {
     /// `server_bin` is optional. If `None` and the connection is refused, an error is
     /// returned immediately. If `Some`, the server is spawned with `--socket host:port
     /// --multi-client` and the client polls until it becomes ready (up to 30 s).
-    pub fn tcp_with_autostart(
-        host: &str,
-        port: u16,
-        server: Option<AutoStart<'_>>,
-        verbosity: Verbosity,
-    ) -> Result<Self> {
+    pub fn tcp_with_autostart(host: &str, port: u16, server: Option<AutoStart<'_>>, verbosity: Verbosity) -> Result<Self> {
         match TcpStream::connect((host, port)) {
             Ok(stream) => Self::from_tcp(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -159,12 +155,7 @@ impl Transport {
                 }
                 eprintln!("No server listening on {host}:{port} — starting {bin}...");
 
-                Command::new(bin)
-                    .args(&args)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| spawn_error(bin, &e))?;
+                Command::new(bin).args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| spawn_error(bin, &e))?;
 
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
@@ -172,12 +163,7 @@ impl Transport {
                     match TcpStream::connect((host, port)) {
                         Ok(stream) => return Self::from_tcp(stream),
                         Err(_) if Instant::now() < deadline => {}
-                        Err(_) => {
-                            return Err(format!(
-                                "{bin} did not become ready on {host}:{port} within 30s"
-                            )
-                            .into())
-                        }
+                        Err(_) => return Err(format!("{bin} did not become ready on {host}:{port} within 30s").into()),
                     }
                 }
             }
@@ -217,8 +203,7 @@ impl Transport {
     #[cfg(unix)]
     pub fn unix_socket(path: &str) -> Result<Self> {
         use std::os::unix::net::UnixStream;
-        let stream = UnixStream::connect(path)
-            .map_err(|e| format!("cannot connect to daemon socket {path}: {e}"))?;
+        let stream = UnixStream::connect(path).map_err(|e| format!("cannot connect to daemon socket {path}: {e}"))?;
         let writer = stream.try_clone()?;
         let peer = Peer::Daemon(stream.try_clone()?);
         Ok(Self { reader: MessageReader::new(stream), writer: Box::new(writer), peer })

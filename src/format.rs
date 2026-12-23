@@ -4,7 +4,7 @@ use crate::protocol::{as_index, line_col, strings, uri_to_path};
 use crate::servers::ServerProfile;
 use crate::session::CallDirection;
 use crate::text::replace_links;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -66,12 +66,33 @@ fn unique_locations(locations: &[Value]) -> Vec<String> {
 
 fn symbol_kind(kind: u64) -> &'static str {
     match kind {
-        1 => "File", 2 => "Module", 3 => "Namespace", 4 => "Package", 5 => "Class",
-        6 => "Method", 7 => "Property", 8 => "Field", 9 => "Constructor", 10 => "Enum",
-        11 => "Interface", 12 => "Function", 13 => "Variable", 14 => "Constant",
-        15 => "String", 16 => "Number", 17 => "Boolean", 18 => "Array", 19 => "Object",
-        20 => "Key", 21 => "Null", 22 => "EnumMember", 23 => "Struct", 24 => "Event",
-        25 => "Operator", 26 => "TypeParameter", _ => "Unknown",
+        1 => "File",
+        2 => "Module",
+        3 => "Namespace",
+        4 => "Package",
+        5 => "Class",
+        6 => "Method",
+        7 => "Property",
+        8 => "Field",
+        9 => "Constructor",
+        10 => "Enum",
+        11 => "Interface",
+        12 => "Function",
+        13 => "Variable",
+        14 => "Constant",
+        15 => "String",
+        16 => "Number",
+        17 => "Boolean",
+        18 => "Array",
+        19 => "Object",
+        20 => "Key",
+        21 => "Null",
+        22 => "EnumMember",
+        23 => "Struct",
+        24 => "Event",
+        25 => "Operator",
+        26 => "TypeParameter",
+        _ => "Unknown",
     }
 }
 
@@ -134,10 +155,9 @@ pub fn format_capabilities(caps: &Value) -> String {
             "signatureHelpProvider" => in_parentheses(triggers(options).as_slice()),
             "codeActionProvider" => in_parentheses(&strings(&options["codeActionKinds"]).collect::<Vec<_>>()),
             "semanticTokensProvider" => in_parentheses(&enabled(options, &[("full", "full"), ("range", "range")])),
-            "diagnosticProvider" => in_parentheses(&enabled(
-                options,
-                &[("interFileDependencies", "inter-file"), ("workspaceDiagnostics", "workspace")],
-            )),
+            "diagnosticProvider" => {
+                in_parentheses(&enabled(options, &[("interFileDependencies", "inter-file"), ("workspaceDiagnostics", "workspace")]))
+            }
             "executeCommandProvider" => {
                 row(label, &strings(&options["commands"]).collect::<Vec<_>>().join(", "));
                 continue;
@@ -292,7 +312,10 @@ fn diagnostics_text(resp: &Value, shown: &Shown) -> Option<String> {
         })
         .map(|d| {
             let sev = match d["severity"].as_u64() {
-                Some(1) => "ERROR", Some(2) => "WARN", Some(4) => "HINT", _ => "INFO",
+                Some(1) => "ERROR",
+                Some(2) => "WARN",
+                Some(4) => "HINT",
+                _ => "INFO",
             };
             let msg = d["message"].as_str().unwrap_or("");
             format!("[{sev}] line {} — {msg}", start_of(&d["range"]))
@@ -355,10 +378,7 @@ pub fn format_code_actions(resp: &Value) -> String {
 /// The edits of a rename in the file at `uri`, one per line.
 fn edit_lines(uri: Option<&str>, edits: &Value) -> Vec<String> {
     let path = uri.map_or("?", uri_to_path);
-    entries(edits)
-        .iter()
-        .map(|e| format!("{path}:{}  →  {}", start_of(&e["range"]), e["newText"].as_str().unwrap_or("")))
-        .collect()
+    entries(edits).iter().map(|e| format!("{path}:{}  →  {}", start_of(&e["range"]), e["newText"].as_str().unwrap_or(""))).collect()
 }
 
 pub fn format_rename(resp: &Value) -> String {
@@ -379,14 +399,41 @@ pub fn format_rename(resp: &Value) -> String {
 // none (the order kotlin-lsp 262.x declared).  The server's own legend from
 // `semanticTokensProvider.legend` takes precedence.
 const TOKEN_TYPES: &[&str] = &[
-    "namespace", "class", "enum", "interface", "struct", "typeParameter",
-    "type", "parameter", "variable", "property", "enumMember", "event",
-    "function", "method", "macro", "keyword", "modifier", "comment",
-    "string", "number", "regexp", "operator", "decorator",
+    "namespace",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "type",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+    "decorator",
 ];
 const TOKEN_MODIFIERS: &[&str] = &[
-    "declaration", "definition", "readonly", "static", "deprecated",
-    "abstract", "async", "modification", "documentation", "defaultLibrary",
+    "declaration",
+    "definition",
+    "readonly",
+    "static",
+    "deprecated",
+    "abstract",
+    "async",
+    "modification",
+    "documentation",
+    "defaultLibrary",
 ];
 
 pub fn format_semantic_tokens(resp: &Value, caps: &Value) -> String {
@@ -412,15 +459,11 @@ pub fn format_semantic_tokens(resp: &Value, caps: &Value) -> String {
     for &[delta_line, delta_start, length, token_type, modifiers] in tokens {
         line += delta_line;
         start = if delta_line > 0 { delta_start } else { start + delta_start };
-        let type_name =
-            usize::try_from(token_type).ok().and_then(|t| token_types.get(t)).map_or("unknown", String::as_str);
+        let type_name = usize::try_from(token_type).ok().and_then(|t| token_types.get(t)).map_or("unknown", String::as_str);
         // Bit n of the number stands for modifier n.
         let modifiers: Vec<&String> =
             token_modifiers.iter().take(64).enumerate().filter(|(n, _)| modifiers & (1 << n) != 0).map(|(_, m)| m).collect();
-        lines.push(format!(
-            "line {}:{} len={length} — {type_name}{}",
-            line + 1, start + 1, in_parentheses(&modifiers)
-        ));
+        lines.push(format!("line {}:{} len={length} — {type_name}{}", line + 1, start + 1, in_parentheses(&modifiers)));
     }
     joined(&lines).unwrap_or_else(|| "No semantic tokens.".into())
 }
@@ -448,10 +491,21 @@ pub fn format_inlay_hints(resp: &Value) -> String {
 
 fn completion_kind(kind: u64) -> Option<&'static str> {
     Some(match kind {
-        1 => "Text", 2 => "Method", 3 => "Function", 4 => "Constructor",
-        5 => "Field", 6 => "Variable", 7 => "Class", 8 => "Interface",
-        9 => "Module", 10 => "Property", 13 => "Enum", 14 => "Keyword",
-        15 => "Snippet", 25 => "TypeParam", _ => return None,
+        1 => "Text",
+        2 => "Method",
+        3 => "Function",
+        4 => "Constructor",
+        5 => "Field",
+        6 => "Variable",
+        7 => "Class",
+        8 => "Interface",
+        9 => "Module",
+        10 => "Property",
+        13 => "Enum",
+        14 => "Keyword",
+        15 => "Snippet",
+        25 => "TypeParam",
+        _ => return None,
     })
 }
 
@@ -471,8 +525,7 @@ pub fn format_context(answers: &ContextAnswers, source: Option<&str>, profile: &
         (format!("## References ({})", references.len()), first_of(&references, 12)),
         ("## Diagnostics".to_owned(), diagnostics_text(&answers.diagnostics, &Shown::ByProfile { profile, source })),
     ];
-    let shown: Vec<String> =
-        sections.into_iter().filter_map(|(title, text)| Some(format!("{title}\n{}\n", text?))).collect();
+    let shown: Vec<String> = sections.into_iter().filter_map(|(title, text)| Some(format!("{title}\n{}\n", text?))).collect();
     let text = if shown.is_empty() { "No information available.\n".to_owned() } else { shown.join("\n") };
     format!("{text}---\n")
 }

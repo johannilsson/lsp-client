@@ -2,7 +2,7 @@
 //! how a message is built, framed and read, and what we tell a server in
 //! `initialize`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 

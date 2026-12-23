@@ -105,9 +105,7 @@ impl SessionInfo {
         }
         // Same version number: compare builds, unless either side cannot tell.
         let is_other_build = self.build.as_deref().zip(our_build).is_some_and(|(theirs, ours)| theirs != ours);
-        is_other_build.then(|| {
-            format!("Warning: the daemon was started by a different build of lsp-client {ours}: {fix}")
-        })
+        is_other_build.then(|| format!("Warning: the daemon was started by a different build of lsp-client {ours}: {fix}"))
     }
 
     /// Returns true if the daemon process is still running.
@@ -123,9 +121,7 @@ impl SessionInfo {
 
 pub fn unix_timestamp() -> u64 {
     use std::time::SystemTime;
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

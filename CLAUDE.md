@@ -8,8 +8,7 @@ running per workspace. `README.md` is the reference for the commands; keep it in
   pinned toolchain; `tests/generic_server.rs` needs python3; `tests/kotlin_lsp.rs` skips
   itself without `kotlin-lsp` on `PATH`.
 - `cargo clippy --all-targets` — zero warnings; CI runs it with `-D warnings`.
-- No `cargo fmt`: this code has never been run through rustfmt, which would rewrite most of
-  it. Match the code around you.
+- `cargo fmt` before committing any Rust changes; CI runs it with `--check`.
 
 ## Rust style
 `[lints]` in `Cargo.toml` checks the mechanical rules. These are the ones it cannot check:

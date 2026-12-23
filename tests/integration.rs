@@ -17,11 +17,7 @@ fn fixture_root() -> PathBuf {
 }
 
 fn fixture_file(name: &str) -> String {
-    fixture_root()
-        .join("src")
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
+    fixture_root().join("src").join(name).to_string_lossy().into_owned()
 }
 
 fn lsp_cmd() -> Command {
@@ -47,21 +43,12 @@ fn setup() {
         // Always start a fresh daemon: one left over from an earlier run may be
         // from an older build, and would answer with that build's behaviour.
         let _ = lsp_cmd().args(["session", "stop"]).output();
-        let out = lsp_cmd()
-            .args(["session", "start", "--wait"])
-            .output()
-            .expect("failed to run session start");
-        assert!(
-            out.status.success(),
-            "daemon failed to start:\n{}",
-            String::from_utf8_lossy(&out.stderr),
-        );
+        let out = lsp_cmd().args(["session", "start", "--wait"]).output().expect("failed to run session start");
+        assert!(out.status.success(), "daemon failed to start:\n{}", String::from_utf8_lossy(&out.stderr));
         // Pre-warm: open lib.rs and wait for rust-analyzer to finish analyzing it.
         // Without this, the first definition/hover query on a cold daemon may get
         // empty results because rust-analyzer hasn't indexed the file yet.
-        let _ = lsp_cmd()
-            .args(["--wait-for-index", "query", "symbols", &fixture_file("lib.rs")])
-            .output();
+        let _ = lsp_cmd().args(["--wait-for-index", "query", "symbols", &fixture_file("lib.rs")]).output();
     });
 }
 
@@ -71,10 +58,7 @@ fn setup() {
 
 fn run(args: &[&str]) -> Output {
     setup();
-    lsp_cmd()
-        .args(args)
-        .output()
-        .expect("failed to run lsp-client")
+    lsp_cmd().args(args).output().expect("failed to run lsp-client")
 }
 
 fn stdout(out: &Output) -> String {
@@ -161,8 +145,7 @@ fn test_json_flag() {
     let out = run(&["--json", "query", "symbols", &fixture_file("lib.rs")]);
     assert_ok(&out);
     let s = stdout(&out);
-    let json: serde_json::Value =
-        serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON: {e}\noutput: {s}"));
+    let json: serde_json::Value = serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON: {e}\noutput: {s}"));
     assert_eq!(json["ok"], serde_json::json!(true), "expected ok=true: {s}");
     assert!(json["result"].is_array(), "expected result array: {s}");
 }
