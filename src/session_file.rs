@@ -171,13 +171,17 @@ impl SessionInfo {
 
     /// Returns true if the daemon process is still running.
     pub fn is_alive(&self) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", &self.pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        is_process_alive(self.pid)
     }
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub fn unix_timestamp() -> u64 {

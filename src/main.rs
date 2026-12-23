@@ -548,16 +548,12 @@ fn session_start(effective: &EffectiveConfig, verbosity: Verbosity, idle_timeout
 /// matches `session wait-ready` (2 = timed out, 3 = project import failed).
 fn session_start_wait(effective: &EffectiveConfig, verbosity: Verbosity, wait_file: Option<&str>) {
     let root = &effective.root;
-    let Some(info) = SessionInfo::load(root) else {
-        return; // it has stopped already
-    };
-    let Some(ready) = info.ready() else {
-        return; // it has stopped already, and another one is starting
-    };
+    // The daemon may have stopped since it was started, and another one may be starting.
+    let ready = wait_for_starting_daemon(root, effective.timeout);
     // Starting a daemon requires a language ID, so there is one.
-    let language_id = effective.language_id.as_ref().or(info.language_id.as_ref());
-    let open_first = wait_file.map(|file| OpenFirst { file, language_id: required(language_id, "--language-id") });
-    let outcome = wait_for_daemon_ready(&ready.socket, open_first, verbosity, effective.timeout).unwrap_or_else(|e| {
+    let language_id = effective.language_id.clone().or_else(|| SessionInfo::load(root)?.language_id);
+    let open_first = wait_file.map(|file| OpenFirst { file, language_id: required(language_id.as_ref(), "--language-id") });
+    let outcome = ready.and_then(|r| wait_for_daemon_ready(&r.socket, open_first, verbosity, effective.timeout)).unwrap_or_else(|e| {
         eprintln!("Warning: wait-for-idle failed: {e}");
         exit(2);
     });
@@ -716,7 +712,8 @@ fn session_stop(root: &str, verbosity: Verbosity) {
                         kill_process(server);
                     }
                     kill_process(info.pid);
-                    wait_while(Duration::from_secs(10), || info.is_alive());
+                    let is_server_alive = || info.server_pid.is_some_and(session_file::is_process_alive);
+                    wait_while(Duration::from_secs(10), || info.is_alive() || is_server_alive());
                 }
                 // Ask the daemon to stop cleanly via its control message.
                 // Fall back to SIGTERM if we can't connect.
@@ -1169,7 +1166,7 @@ fn longest_start(timeout: Option<Duration>) -> Duration {
     timeout.map_or(least, |t| t.max(least))
 }
 
-/// Wait for a daemon for `root` that another command started to become ready.
+/// Wait for the daemon for `root`, which this or another command started, to become ready.
 fn wait_for_starting_daemon(root: &str, timeout: Option<Duration>) -> Result<Ready> {
     let max_wait = longest_start(timeout);
     let deadline = Instant::now() + max_wait;
@@ -1178,10 +1175,7 @@ fn wait_for_starting_daemon(root: &str, timeout: Option<Duration>) -> Result<Rea
             Some(SessionInfo { stage: Stage::Ready(ready), .. }) => return Ok(ready),
             Some(info) if info.is_alive() => {}
             _ => {
-                return Err(format!(
-                    "the daemon that was starting for {root} stopped before it was ready (`lsp-client session log` may say why)"
-                )
-                .into());
+                return Err(format!("the daemon for {root} stopped before it was ready (`lsp-client session log` may say why)").into());
             }
         }
         if Instant::now() >= deadline {
