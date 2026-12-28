@@ -264,9 +264,11 @@ fn a_daemon_from_another_build_of_the_same_version_is_reported() {
     let same = ws.run(&["session", "status"]);
     assert!(!stderr(&same).contains("different build"), "{}", stderr(&same));
 
-    // A copy has the same version but a newer modification time, as after a rebuild.
+    // A copy with a newer modification time stands in for a rebuild of the same version.
+    // The time is set here because `fs::copy` keeps the original's on macOS.
     let copy = std::env::temp_dir().join(format!("lsp-client-copy-{}", std::process::id()));
     std::fs::copy(BINARY, &copy).unwrap();
+    std::fs::File::open(&copy).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
     let other = Command::new(&copy).args(["--root", ws.0.to_str().unwrap(), "session", "status"]).output().unwrap();
     let _ = std::fs::remove_file(&copy);
     assert!(stderr(&other).contains("different build of lsp-client") && stderr(&other).contains("session stop"), "{}", stderr(&other));
