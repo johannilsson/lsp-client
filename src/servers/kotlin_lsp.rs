@@ -6,7 +6,7 @@
 //! it asks which to use with `window/showMessageRequest`. It also announces its
 //! own log file in a `window/logMessage` ("Log file: <path>"). The notifications are
 //! undocumented and were read off the server's own messages (tested with
-//! 271.2085.0), so everything that depends on them is here, and only runs when
+//! 271.2085.0 and 271.6135.0), so everything that depends on them is here, and only runs when
 //! this profile is in use.
 
 use super::{ImportState, ServerFacts, ServerProfile};
@@ -80,11 +80,10 @@ impl ServerProfile for KotlinLsp {
             }
             // "I am going to import": the import can start several seconds after
             // `initialized` and may report no `$/progress` at all, so from now on
-            // being idle also means the import has finished.
+            // being idle also means the import has finished. After a finished import it
+            // is the only sign that the server imports again, because a build file changed.
             Some("intellij/workspaceImportStatus") => {
-                if !matches!(facts.import, ImportState::Finished { .. }) {
-                    facts.import.start();
-                }
+                facts.import.start();
                 if let Some(blocked) = msg["params"]["blockedFolders"].as_array() {
                     self.blocked.clone_from(blocked);
                 }
@@ -396,11 +395,21 @@ mod tests {
         assert_eq!(facts.import, ImportState::Running { earlier_problems: vec![] });
         kt.on_message(&state("FINISHED", "FAILED", "Gradle sync failed"), &mut facts);
         assert!(finished_problem(&facts).contains("Gradle sync failed"), "{:?}", facts.import);
-        // A status after the end does not announce another import; a state that is not the end does.
-        kt.on_message(&json!({"method": "intellij/workspaceImportStatus", "params": {}}), &mut facts);
-        assert_eq!(facts.import.name(), "problem");
+        // A state that is not the end means the import is going on.
         kt.on_message(&state("RUNNING", "", ""), &mut facts);
         assert_eq!(facts.import.name(), "running");
+    }
+
+    #[test]
+    fn a_status_after_a_finished_import_announces_another() {
+        let mut kt = KotlinLsp::default();
+        let mut facts = ServerFacts::default();
+        kt.on_message(&state("FINISHED", "FAILED", "Gradle sync failed"), &mut facts);
+        let earlier_problems = facts.import.problems().to_vec();
+        kt.on_message(&json!({"method": "intellij/workspaceImportStatus", "params": {"blockedFolders": []}}), &mut facts);
+        assert_eq!(facts.import, ImportState::Running { earlier_problems });
+        kt.on_message(&state("FINISHED", "SUCCESS", ""), &mut facts);
+        assert_eq!(facts.import, ImportState::Finished { problems: vec![] });
     }
 
     #[test]

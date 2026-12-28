@@ -154,6 +154,34 @@ fn a_server_that_calls_itself_kotlin_lsp_gets_the_kotlin_lsp_profile() {
 }
 
 #[test]
+fn the_import_state_follows_an_import_after_the_first() {
+    if !python3_available() {
+        eprintln!("skipped: python3 not available");
+        return;
+    }
+    let ws = Workspace::new("reload");
+    let file = ws.0.join("a.txt");
+    std::fs::write(&file, "hello\nhello\n").unwrap();
+    let hover = |line: &str| ws.run(&["query", "hover", file.to_str().unwrap(), line, "1"]);
+    let out = ws.start_fake(&[], &[("FAKE_LSP_INTELLIJ", "1"), ("FAKE_LSP_SERVER_NAME", KOTLIN_NAME), ("FAKE_LSP_RELOAD", "1")]);
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+
+    // The server imports again: an answer it gives meanwhile comes with a warning.
+    let during = hover("1");
+    assert!(stderr(&during).contains("import is still running"), "stderr: {}", stderr(&during));
+    assert!(status_stdout(&ws).contains("import:      running"), "{}", status_stdout(&ws));
+    let wait = ws.run(&["session", "wait-ready", "--wait-timeout", "3s"]);
+    assert_eq!(wait.status.code(), Some(2), "stderr: {}", stderr(&wait));
+
+    // It worked this time, so the first import's failure is gone too.
+    let after = hover("2");
+    assert!(after.status.success() && !stderr(&after).contains("Warning"), "stderr: {}", stderr(&after));
+    assert!(status_stdout(&ws).contains("import:      ok"), "{}", status_stdout(&ws));
+    let wait = ws.run(&["session", "wait-ready"]);
+    assert_eq!(wait.status.code(), Some(0), "stderr: {}", stderr(&wait));
+}
+
+#[test]
 fn the_profile_can_be_forced_off_or_on() {
     if !python3_available() {
         eprintln!("skipped: python3 not available");
