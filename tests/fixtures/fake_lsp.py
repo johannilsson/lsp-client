@@ -11,6 +11,9 @@ Environment variables change what it does:
   `window/logMessage` sent before the `initialize` answer, as kotlin-lsp does.
 - FAKE_LSP_INTELLIJ=1: also send kotlin-lsp's `intellij/workspaceImport*`
   notifications, reporting a failed import, as kotlin-lsp would.
+- FAKE_LSP_RELOAD=1: import again, as kotlin-lsp does when a build file changes.
+  A hover on the first line starts it and one on the second line ends it, with
+  success.
 - FAKE_LSP_STDERR: write this line to stderr at startup.
 - FAKE_LSP_INIT_ERROR: answer `initialize` with this error message (code
   -32803) instead of a result, and keep running, as kotlin-lsp once did.
@@ -83,6 +86,12 @@ while True:
     elif method == "textDocument/hover":
         time.sleep(float(os.environ.get("FAKE_LSP_HOVER_DELAY", "0")))
         line = m["params"]["position"]["line"] + 1
+        if os.environ.get("FAKE_LSP_RELOAD") and line == 1:
+            send({"jsonrpc": "2.0", "method": "intellij/workspaceImportStatus", "params": {"blockedFolders": []}})
+        if os.environ.get("FAKE_LSP_RELOAD") and line == 2:
+            send({"jsonrpc": "2.0", "method": "intellij/workspaceImportState", "params": {
+                "phase": "FINISHED", "folders": [{"folderUri": "file:///fake/", "status": "SUCCESS"}],
+            }})
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"contents": {"kind": "markdown",
               "value": "hover from the fake server at line %d" % line}}})
     elif method == "shutdown":

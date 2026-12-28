@@ -698,8 +698,10 @@ fn print_running(info: &SessionInfo, ready: &Ready, output: Output) {
         ImportState::NotReported => println!("import:      n/a (the server does not report project imports)"),
         reported => println!("import:      {}", reported.name()),
     }
+    // While an import runs, the problems are those of the one before it, which it may fix.
+    let label = if matches!(import, ImportState::Running { .. }) { "the import before this one: " } else { "" };
     for p in import.problems() {
-        println!("             {p}");
+        println!("             {label}{p}");
     }
 }
 
