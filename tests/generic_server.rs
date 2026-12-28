@@ -169,7 +169,8 @@ fn the_import_state_follows_an_import_after_the_first() {
     // The server imports again: an answer it gives meanwhile comes with a warning.
     let during = hover("1");
     assert!(stderr(&during).contains("import is still running"), "stderr: {}", stderr(&during));
-    assert!(status_stdout(&ws).contains("import:      running"), "{}", status_stdout(&ws));
+    let status = status_stdout(&ws);
+    assert!(status.contains("import:      running") && status.contains("the import before this one: project import failed"), "{status}");
     let wait = ws.run(&["session", "wait-ready", "--wait-timeout", "3s"]);
     assert_eq!(wait.status.code(), Some(2), "stderr: {}", stderr(&wait));
 

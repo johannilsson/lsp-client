@@ -81,7 +81,8 @@ impl ServerProfile for KotlinLsp {
             // "I am going to import": the import can start several seconds after
             // `initialized` and may report no `$/progress` at all, so from now on
             // being idle also means the import has finished. After a finished import it
-            // is the only sign that the server imports again, because a build file changed.
+            // is the only sign that the server imports again, because a build file changed
+            // (seen with 271.6135.0; the older version never did that).
             Some("intellij/workspaceImportStatus") => {
                 facts.import.start();
                 if let Some(blocked) = msg["params"]["blockedFolders"].as_array() {
