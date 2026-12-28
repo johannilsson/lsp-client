@@ -1,0 +1,32 @@
+name: macOS
+
+# The CI tests on macOS. Kept out of the pull-request checks: GitHub often had no
+# macOS runner free, and a job that gets none fails after 15 minutes.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version and its components (clippy, rust-analyzer) are in rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (unit)
+        run: cargo test --bin lsp-client
+
+      - name: Test (other servers)
+        run: cargo test --test generic_server
+
+      - name: Test (integration)
+        run: cargo test --test integration

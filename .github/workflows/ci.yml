@@ -5,11 +5,7 @@ on:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -38,7 +34,6 @@ jobs:
 
       # Only TCP mode works on Windows; this keeps it compiling.
       - name: Clippy (Windows)
-        if: runner.os == 'Linux'
         run: |
           rustup target add x86_64-pc-windows-gnu
           cargo clippy --target x86_64-pc-windows-gnu -- -D warnings
