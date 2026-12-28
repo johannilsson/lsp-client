@@ -13,12 +13,13 @@ on:
     inputs:
       version:
         description: kotlin-lsp version to download
-        default: "271.2085.0"
+        default: "271.6135.0"
 
 env:
   # Bump when a newer kotlin-lsp has been checked; run by hand with another
-  # version to try it first.
-  KOTLIN_LSP_VERSION: ${{ inputs.version || '271.2085.0' }}
+  # version to try it first. Builds expire some weeks after release ("This build of
+  # kotlin-server has expired"), and then every test here fails until this is bumped.
+  KOTLIN_LSP_VERSION: ${{ inputs.version || '271.6135.0' }}
 
 jobs:
   test:

@@ -168,7 +168,7 @@ The profile is chosen after the server answers `initialize`: from the server's o
 ### kotlin-lsp (Kotlin)
 
 ```sh
-# macOS (not tried, see "Platforms" under Known limitations)
+# macOS (see "Platforms" under Known limitations)
 brew install JetBrains/utils/kotlin-lsp
 # Linux/Windows: download the standalone archive from
 # https://github.com/Kotlin/kotlin-lsp/releases, unpack it and put bin/intellij-server
@@ -243,7 +243,7 @@ Pass `--tcp` to bypass the daemon entirely and connect directly to a TCP languag
 
 ## Known limitations
 
-**Platforms:** everything was tested on Linux x64 only (kotlin-lsp 271.2085.0, rust-analyzer). macOS has not been tried: it should build, but the daemon's liveness check, its paths under `/tmp` and the session-file cache directory have never been run there, and neither has the `brew install JetBrains/utils/kotlin-lsp` line above. Windows has no daemon mode, because the CLI talks to the daemon over a Unix domain socket: `session start` says so and fails. Use direct TCP mode (`--tcp`) there, against a server you start yourself. That has been tried under Wine with a fake server (hover, definition and rename), not on Windows itself or with a real language server; CI only checks that the Windows build compiles. Tracked in [#35](https://github.com/johannilsson/lsp-client/issues/35).
+**Platforms:** the test suites pass on Linux x64 and on macOS arm64, with rust-analyzer and with kotlin-lsp (271.6135.0 on macOS). The `brew install JetBrains/utils/kotlin-lsp` line above has not been checked on a clean machine, and macOS x64 has not been tried. kotlin-lsp builds expire: an old one exits at startup with `This build of kotlin-server has expired`, and the fix is to install a newer one. Windows has no daemon mode, because the CLI talks to the daemon over a Unix domain socket: `session start` says so and fails. Use direct TCP mode (`--tcp`) there, against a server you start yourself. That has been tried under Wine with a fake server (hover, definition and rename), not on Windows itself or with a real language server; CI only checks that the Windows build compiles. Tracked in [#35](https://github.com/johannilsson/lsp-client/issues/35).
 
 **Android projects (kotlin-lsp):** Android Gradle Plugin support in kotlin-lsp is experimental. Tested with kotlin-lsp 271.2085.0 on an AGP 9.5 / Gradle 9.8 app that uses a JVM-only `includeBuild`: once the Gradle sync succeeds, hover, definition, references, workspace symbols and diagnostics work, including across the included build and into library jars. Things to watch for:
 
