@@ -1,11 +1,10 @@
 name: macOS
 
 # The CI tests on macOS. Kept out of the pull-request checks: GitHub often had no
-# macOS runner free, and a job that gets none fails after 15 minutes.
+# macOS runner free, and a job that gets none fails after 15 minutes. By hand only, to
+# save macOS minutes: run it after a change that could behave differently there.
 
 on:
-  schedule:
-    - cron: "17 4 * * 1" # Mondays
   workflow_dispatch:
 
 jobs:
